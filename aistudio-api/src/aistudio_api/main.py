@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -13,6 +14,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     server_parser = subparsers.add_parser("server", help="启动 Gemini 兼容 API 服务")
     server_parser.add_argument("--port", type=int, default=settings.port)
+    server_parser.add_argument(
+        "--host",
+        default=os.getenv("AISTUDIO_HOST", "0.0.0.0"),
+        help="Bind address; AISTUDIO_HOST=127.0.0.1 keeps it local-only",
+    )
     return parser
 
 
@@ -23,15 +29,19 @@ def main():
     import sys
 
     from aistudio_api.api.app import main as server_main
-
-    port = getattr(args, "port", None)
     from aistudio_api.config import settings
 
+    port = getattr(args, "port", None)
+    host = getattr(args, "host", None)
+
     port_val = port if port is not None else settings.port
+    host_val = host if host is not None else os.getenv("AISTUDIO_HOST", "0.0.0.0")
     sys.argv = [
         "aistudio-api-server",
         "--port",
         str(port_val),
+        "--host",
+        str(host_val),
     ]
     server_main()
 

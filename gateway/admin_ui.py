@@ -193,7 +193,7 @@ async function api(url, opt = {}) {
   const r = await fetch(url, {...opt, headers});
   if (r.status === 401) {
     if (url.startsWith('/__gateway/')) { location.href = '/login'; }
-    throw new Error('未登录或 New API 会话已过期，请重新登录');
+    throw new Error('未登录或管理会话已过期，请重新登录');
   }
   if (!r.ok) {
     let msg = 'HTTP ' + r.status;
@@ -492,13 +492,59 @@ async function loadFriend() {
   const s = await api('/__gateway/slug');
   let q = {};
   try { q = await api('/__gateway/quick-url'); } catch {}
+  const fixedText = s.url
+    ? s.url
+    : (s.slug
+        ? `${s.slug}${s.domain_suffix || ''}（需配置真实域名后缀 GATEWAY_DOMAIN_SUFFIX）`
+        : '未限制（如需启用随机前缀，点击下方按钮或设置 GATEWAY_DOMAIN_SUFFIX）');
+  const quickText = q.api_url || q.url || '未运行';
   $('friend-box').innerHTML = `
-    <p><b>固定域名当前入口：</b><span class="mono">${esc(s.url || s.slug || '-')}</span></p>
-    <p><b>临时隧道当前地址：</b><span class="mono">${esc(q.api_url || q.url || '未运行')}</span></p>
+    <p><b>固定域名当前入口：</b><span class="mono">${esc(fixedText)}</span></p>
+    <p><b>临时隧道当前地址：</b><span class="mono" id="quick-url-val">${esc(quickText)}</span></p>
     <div class="row" style="margin-top:12px">
       <button class="btn primary" id="btn-slug-rotate">随机换一个固定前缀</button>
-    </div>`;
-  $('btn-slug-rotate').addEventListener('click', rotateSlug);
+      <button class="btn primary" id="btn-quick-rotate">生成 / 换一个临时域名</button>
+      <button class="btn" id="btn-quick-copy">复制临时地址</button>
+    </div>
+    <div id="friend-msg" style="margin-top:10px;font-size:13px;color:var(--muted)"></div>`;
+  $('btn-slug-rotate').addEventListener('click', run(rotateSlug));
+  $('btn-quick-rotate').addEventListener('click', run(rotateQuickUrl));
+  $('btn-quick-copy').addEventListener('click', () => {
+    const val = ($('quick-url-val').textContent || '').trim();
+    const msg = $('friend-msg');
+    if (!val.startsWith('http')) {
+      msg.style.color = 'var(--err)';
+      msg.textContent = '当前没有可复制的临时地址，请先点击「生成 / 换一个临时域名」。';
+      return;
+    }
+    navigator.clipboard.writeText(val).then(() => {
+      msg.style.color = 'var(--ok)';
+      msg.textContent = '已复制: ' + val;
+    });
+  });
+}
+
+async function rotateQuickUrl() {
+  const btn = $('btn-quick-rotate');
+  const msg = $('friend-msg');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在申请临时隧道...';
+  msg.style.color = 'var(--muted)';
+  msg.textContent = '正在连接 Cloudflare 申请 *.trycloudflare.com 临时地址（最长约 20 秒）...';
+  try {
+    const d = await api('/__gateway/quick-url/rotate', {method: 'POST'});
+    await loadFriend();
+    if (d.api_url) {
+      $('friend-msg').style.color = 'var(--ok)';
+      $('friend-msg').textContent = '新临时地址已就绪: ' + d.api_url;
+    }
+  } finally {
+    if ($('btn-quick-rotate')) {
+      $('btn-quick-rotate').disabled = false;
+      $('btn-quick-rotate').textContent = old;
+    }
+  }
 }
 
 async function rotateSlug() {

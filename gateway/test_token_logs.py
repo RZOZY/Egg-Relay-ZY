@@ -1,4 +1,4 @@
-﻿"""调用日志 Token 展示的单元测试（标准库 unittest）。
+"""调用日志 Token 展示的单元测试（标准库 unittest）。
 
 刻意做到「三不」：
     不启动 uvicorn（用 TestClient 在进程内跑）；
@@ -1243,6 +1243,80 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             gateway._MODEL_CIRCUIT.clear()
             gateway._client = orig_client
             gateway.quota_store.consume = orig_consume
+
+
+class TestOpenSourceOutOfBox(unittest.TestCase):
+    """验证面向开源用户的 IP 直连管理、后缀规范化与缺失 cloudflared 容错。"""
+
+    def test_literal_ip_admin_entry_requires_login_and_blocks_cf(self):
+        client = TestClient(gateway.app)
+        # 内网 / Tailscale / VPS IP 直连可打开登录页
+        r_login = client.get("/login", headers={"host": "192.168.1.50:3001"})
+        self.assertEqual(r_login.status_code, 200)
+        # 未登录访问管理页面重定向登录，API 返回 401（绝不免密放行）
+        r_adm = client.get(
+            "/admin", headers={"host": "100.64.0.5:3001"}, follow_redirects=False
+        )
+        self.assertEqual(r_adm.status_code, 302)
+        r_api = client.get("/__gateway/health", headers={"host": "100.64.0.5:3001"})
+        self.assertEqual(r_api.status_code, 401)
+        # 经过 Cloudflare 转发时不允许通过伪造 IP Host 进入后台
+        r_cf = client.get(
+            "/login",
+            headers={"host": "192.168.1.50:3001", "cf-connecting-ip": "1.2.3.4"},
+        )
+        self.assertEqual(r_cf.status_code, 404)
+
+    def test_domain_suffix_normalization(self):
+        self.assertEqual(gateway._normalize_domain_suffix("my.dev"), ".my.dev")
+        self.assertEqual(gateway._normalize_domain_suffix(".my.dev"), ".my.dev")
+        self.assertEqual(gateway._normalize_domain_suffix("  "), ".example.com")
+
+    def test_quick_tunnel_missing_binary_returns_503_json(self):
+        orig_exe = gateway.CLOUDFLARED_EXE
+        gateway.CLOUDFLARED_EXE = Path("/nonexistent-dir/cloudflared-missing")
+        gateway._ADMIN_SESSIONS["ut-oss"] = time.time() + 3600
+        try:
+            client = TestClient(gateway.app, base_url=ADMIN_HOST)
+            client.cookies.set("gw_admin", "ut-oss", domain="admin.example.com")
+            r = client.post("/__gateway/quick-url/rotate")
+            self.assertEqual(r.status_code, 503)
+            body = r.json()
+            self.assertFalse(body["success"])
+            self.assertIn("cloudflared", body["message"])
+        finally:
+            gateway.CLOUDFLARED_EXE = orig_exe
+            gateway._ADMIN_SESSIONS.pop("ut-oss", None)
+
+    def test_admin_ui_has_quick_tunnel_controls_and_clean_text(self):
+        gateway._ADMIN_SESSIONS["ut-oss2"] = time.time() + 3600
+        try:
+            client = TestClient(gateway.app, base_url=ADMIN_HOST)
+            client.cookies.set("gw_admin", "ut-oss2", domain="admin.example.com")
+            html = client.get("/admin").text
+            self.assertIn("btn-quick-rotate", html)
+            self.assertNotIn("New API 会话已过期", html)
+        finally:
+            gateway._ADMIN_SESSIONS.pop("ut-oss2", None)
+
+    def test_upstream_headers_override_client_auth_headers(self):
+        orig = gateway.UPSTREAM_API_KEY
+        gateway.UPSTREAM_API_KEY = "sk-internal-test"
+        try:
+            hdrs = gateway._upstream_headers(
+                {
+                    "Authorization": "Bearer sk-friend",
+                    "x-api-key": "sk-friend",
+                    "x-goog-api-key": "sk-friend",
+                    "content-type": "application/json",
+                }
+            )
+            self.assertEqual(hdrs["Authorization"], "Bearer sk-internal-test")
+            self.assertNotIn("x-api-key", hdrs)
+            self.assertNotIn("x-goog-api-key", hdrs)
+            self.assertEqual(hdrs["content-type"], "application/json")
+        finally:
+            gateway.UPSTREAM_API_KEY = orig
 
 
 if __name__ == "__main__":

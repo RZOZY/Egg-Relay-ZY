@@ -13,10 +13,9 @@
 [Cloudflare Edge] (免费版 100s 无字节超时限制)
    │ cloudflared (protocol: http2, edge-ip-version: 4)
    ▼
-[Cloud Node: InstaBox Linux /data/relay]
-   ├─ keepalive-gateway  127.0.0.1:3001  (CF 心跳保活 / 隔离缓存 / 7周期日志 / 配额)
-   ├─ New API (Docker)   127.0.0.1:3002  (容器内 :3000，渠道与令牌管理)
-   └─ tailscaled         <CLOUD_TS_IP>   (状态持久化于 /data/relay/tailscale-state)
+[Cloud Node: InstaBox / VPS Linux /data/relay]
+   ├─ gateway (`gateway/gateway.py`)  127.0.0.1:3001  (CF 心跳保活 / 独立鉴权与配额 / 隔离缓存 / 7周期日志 / /admin)
+   └─ tailscaled                      <CLOUD_TS_IP>   (状态持久化于 /data/relay/tailscale-state)
    │
    │ Tailscale WireGuard 内网直连 (无 CF 100s 限制)
    ▼
@@ -143,11 +142,11 @@
 
 ### 4.1 安装基础环境与 Tailscale
 ```bash
-mkdir -p /data/relay/{bin,new-api-data,keepalive-gateway/cache,cloudflared,tailscale-state}
+mkdir -p /data/relay/{bin,gateway/cache,cloudflared,tailscale-state}
 curl -fsSL https://tailscale.com/install.sh | sh
 curl -fsSL -o /data/relay/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
 chmod +x /data/relay/bin/cloudflared
-python3 -m venv /data/relay/venv && /data/relay/venv/bin/pip install -q fastapi uvicorn httpx
+python3 -m venv /data/relay/.venv && /data/relay/.venv/bin/pip install -q -r /data/relay/requirements.txt
 
 sudo mkdir -p /run/tailscale
 sudo nohup tailscaled --state=/data/relay/tailscale-state/tailscaled.state --socket=/run/tailscale/tailscaled.sock >/data/relay/tailscale-state/tailscaled.log 2>&1 &
@@ -155,31 +154,17 @@ sleep 2
 sudo tailscale up --hostname=instabox-relay
 ```
 
-### 4.2 启动 `New API` 容器（`:3002`）
+### 4.2 启动独立中转网关 `gateway`（`:3001`）
 ```bash
-docker run -d --name new-api --restart unless-stopped \
-  -p 127.0.0.1:3002:3000 \
-  -v /data/relay/new-api-data:/data \
-  -e TZ=Asia/Shanghai \
-  -e SESSION_SECRET=<RANDOM_HEX_48> \
-  -e CRYPTO_SECRET=<RANDOM_HEX_32> \
-  -e GENERATE_DEFAULT_TOKEN=false \
-  -e MEMORY_CACHE_ENABLED=true \
-  calciumion/new-api:latest
-```
-- 渠道 #1 `base_url` 配置为 `http://<HOME_TS_IP>:8080`，`key` 为 `aistudio-api` 内部密钥。
-- 若关闭 New API 内存过载误报：在 `one-api.db` 的 `options` 表将 `performance_setting` 设为 `monitor_enabled=false, monitor_memory_threshold=0`。
-
-### 4.3 启动保活网关 `keepalive-gateway`（`:3001`）
-```bash
-cd /data/relay/keepalive-gateway
-GATEWAY_UPSTREAM=http://127.0.0.1:3002 \
-GATEWAY_NEWAPI_DB=/data/relay/new-api-data/one-api.db \
+cd /data/relay/gateway
+GATEWAY_UPSTREAM=http://<HOME_TS_IP>:8080 \
+GATEWAY_UPSTREAM_API_KEY=<AISTUDIO_INTERNAL_KEY> \
+GATEWAY_ADMIN_PASSWORD=<ADMIN_PASSWORD> \
 GATEWAY_DOMAIN_SUFFIX=.<YOUR_DOMAIN> \
-nohup /data/relay/venv/bin/python /data/relay/keepalive-gateway/gateway.py >/data/relay/keepalive-gateway/gw.out.log 2>/data/relay/keepalive-gateway/gw.err.log &
+nohup /data/relay/.venv/bin/python /data/relay/gateway/gateway.py >/data/relay/gateway/gw.out.log 2>/data/relay/gateway/gw.err.log &
 ```
 
-### 4.4 配置 `cloudflared` 隧道
+### 4.3 配置 `cloudflared` 隧道
 `/data/relay/cloudflared/config.yml`（**必须强制 `http2` 与 IPv4**）：
 ```yaml
 tunnel: <TUNNEL_UUID>
@@ -199,8 +184,8 @@ ingress:
 ```
 > 若本机 Windows 有代理软件（Clash）且也在跑 `cloudflared`，启动前必须清空 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 并设 `NO_PROXY=*`，并将 `*.argotunnel.com` 与 `cloudflared.exe` 设为 `DIRECT` + 加入 `fake-ip-filter`。
 
-### 4.5 云端一键启动脚本（`/data/relay/start.sh`）
-每次 InstaBox 实例恢复运行后幂等检查并拉起 4 个组件：`tailscaled` → `docker start new-api` → `gateway.py` → `cloudflared run <tunnel>`。
+### 4.4 云端一键启动脚本（`/data/relay/start.sh`，仓库源 `scripts/linux/start.sh`）
+每次 InstaBox 实例恢复运行后幂等检查并拉起各组件：`tailscaled` → `aistudio-api`（如本地一体部署）→ `gateway/gateway.py` → `cloudflared run <tunnel>`。
 
 ---
 
@@ -211,7 +196,7 @@ InstaBox 免费实例存在两条硬限制：`autoSuspendAfterSeconds: 1800`（3
    - 若 `state != "running"` 或 `runtime.ready != true`：按状态调用 `POST /resume`（`paused`/`suspended`）或 `POST /start`（`stopped`/`off`），等待 `ready=true` 后 `exec` 执行 `bash /data/relay/start.sh`；
    - 动态计算剩余时间：`remaining = (runStartedAt + maxRunMinutes) - now`；当 `remaining <= 360s`（提前 6 分钟），主动执行 **`POST /pause` → 等待 `paused` → `POST /resume`（重置 `runStartedAt`）→ `exec bash /data/relay/start.sh`**。
 2. **每 600 秒（10 分钟）主动探活**：
-   - 通过 `exec` 检查 `:3001/__gateway/health`、`:3002/api/status`、`cloudflared` 进程与 `tailscale status`（任一缺失即自动跑 `/data/relay/start.sh`）；
+   - 通过 `exec` 检查 `:3001/__gateway/health` 以及已配置的 `aistudio-api` / `cloudflared` / `tailscale status`（任一缺失即自动跑 `/data/relay/start.sh`）；
    - 请求 `https://admin.<YOUR_DOMAIN>/login` 验证公网链路并刷新活跃计时。
 
 ---
@@ -226,12 +211,11 @@ InstaBox 免费实例存在两条硬限制：`autoSuspendAfterSeconds: 1800`（3
    - `GET http://127.0.0.1:8080/upstreams`（带 `Accept: text/html`）→ `200`
 2. **Tailscale 内网穿透**：
    - InstaBox 内执行 `curl -sf http://<HOME_TS_IP>:8080/health` → `200`
-3. **InstaBox 本地端口**：
-   - `curl -sf http://127.0.0.1:3002/api/status` → `200`
+3. **云端网关本地端口**：
    - `curl -sf http://127.0.0.1:3001/__gateway/health` → `200`
 4. **公网穿透**：
    - `GET https://admin.<YOUR_DOMAIN>/login` → `200`
-   - `GET https://<ACTIVE_SLUG>.<YOUR_DOMAIN>/v1/models`（无鉴权）→ `401`（证明已穿透至 New API）
+   - `GET https://<ACTIVE_SLUG>.<YOUR_DOMAIN>/v1/models`（无鉴权）→ `401`（证明已穿透至独立网关鉴权）
 5. **端到端对话 & 独立上游隔离**：
    - 通过公网 `/v1/chat/completions` 调用非 `4a` 模型（如 `gemini-3.8-flash` 或 `流式扛截断-<prefix>gemini-4-neon`）正常返回正文；
    - 独立上游请求在 `aistudio-api` 请求明细的 `凭证` 列显示为 `<名称>独立上游`，且并发数不超过 `max_concurrency`。

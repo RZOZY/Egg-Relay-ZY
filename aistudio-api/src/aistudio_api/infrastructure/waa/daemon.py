@@ -37,6 +37,10 @@ def _repo_root() -> Path:
 
 def signer_binary_path(root_dir: Path | None = None) -> Path:
     """Return expected path to the compiled local waa-signer binary."""
+    if root_dir is None:
+        override = (os.getenv("AISTUDIO_WAA_SIGNER_BIN") or "").strip()
+        if override:
+            return Path(override)
     bin_name = "waa-signer.exe" if sys.platform == "win32" else "waa-signer"
     return (root_dir or _repo_root()) / "waa-signer" / "bin" / bin_name
 
@@ -99,11 +103,11 @@ class LocalSignerProcess:
         return self._proc is not None and self._proc.returncode is None
 
     def _build_command(self, bin_path: Path) -> list[str]:
-        root_dir = _repo_root()
-        state_dir = root_dir / "data" / "waa_workers"
+        from aistudio_api.config import resolve_data_dir, settings
+
+        state_dir = resolve_data_dir() / "waa_workers"
         state_dir.mkdir(parents=True, exist_ok=True)
         cmd = [str(bin_path), "-state-dir", str(state_dir)]
-        from aistudio_api.config import settings
 
         proxy = (
             settings.proxy_url

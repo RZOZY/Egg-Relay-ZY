@@ -1,37 +1,122 @@
 #!/usr/bin/env bash
-# InstaBox 云端一键拉起脚本（放置于 /data/relay/start.sh）
-set -e
+# Linux / InstaBox 一键拉起与保活恢复脚本
+# - 在仓库根目录或 /data/relay 下均可直接执行
+set -euo pipefail
 
-RELAY_DIR="${RELAY_DIR:-/data/relay}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+if [ -f "$SCRIPT_DIR/gateway/gateway.py" ] || [ -f "$SCRIPT_DIR/keepalive-gateway/gateway.py" ]; then
+  DEFAULT_RELAY_DIR="$SCRIPT_DIR"
+elif [ -f "$SCRIPT_DIR/../../gateway/gateway.py" ]; then
+  DEFAULT_RELAY_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+else
+  DEFAULT_RELAY_DIR="/data/relay"
+fi
+
+RELAY_DIR="${RELAY_DIR:-$DEFAULT_RELAY_DIR}"
+
+if [ -f "$RELAY_DIR/.env" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ''|\#*) continue ;;
+    esac
+    if [[ "$line" == *=* ]]; then
+      key="${line%%=*}"
+      val="${line#*=}"
+      key="${key#"${key%%[![:space:]]*}"}"
+      key="${key%"${key##*[![:space:]]}"}"
+      if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -z "${!key+x}" ]; then
+        val="${val#\"}" ; val="${val%\"}"
+        val="${val#\'}" ; val="${val%\'}"
+        export "$key=$val"
+      fi
+    fi
+  done < "$RELAY_DIR/.env"
+fi
+
 DOMAIN="${RELAY_DOMAIN:-example.com}"
 TUNNEL_NAME="${CF_TUNNEL_NAME:-egg-relay}"
+GW_PORT="${GATEWAY_PORT:-3001}"
+AI_PORT="${AISTUDIO_PORT:-8080}"
 
-if ! pgrep -x tailscaled >/dev/null 2>&1; then
-  sudo mkdir -p /run/tailscale "$RELAY_DIR/tailscale-state"
-  sudo nohup tailscaled \
-    --state="$RELAY_DIR/tailscale-state/tailscaled.state" \
-    --socket=/run/tailscale/tailscaled.sock \
-    >"$RELAY_DIR/tailscale-state/tailscaled.log" 2>&1 &
-  sleep 2
-  sudo tailscale up --hostname=instabox-relay >/dev/null 2>&1 || true
+if [ -d "$RELAY_DIR/gateway" ]; then
+  GW_DIR="$RELAY_DIR/gateway"
+elif [ -d "$RELAY_DIR/keepalive-gateway" ]; then
+  GW_DIR="$RELAY_DIR/keepalive-gateway"
+else
+  echo "[start] 未找到 gateway/ 目录: $RELAY_DIR" >&2
+  exit 1
 fi
 
-if ! docker ps --format '{{.Names}}' | grep -qx 'new-api'; then
-  docker start new-api >/dev/null 2>&1 || true
+if [ -x "$RELAY_DIR/.venv/bin/python" ]; then
+  VENV_PY="$RELAY_DIR/.venv/bin/python"
+elif [ -x "$RELAY_DIR/venv/bin/python" ]; then
+  VENV_PY="$RELAY_DIR/venv/bin/python"
+else
+  echo "[start] 初始化 Python 虚拟环境 ($RELAY_DIR/.venv)..."
+  python3 -m venv "$RELAY_DIR/.venv"
+  "$RELAY_DIR/.venv/bin/pip" install -q -r "$RELAY_DIR/requirements.txt"
+  VENV_PY="$RELAY_DIR/.venv/bin/python"
 fi
 
-if ! pgrep -f 'gateway.py' >/dev/null 2>&1; then
-  cd "$RELAY_DIR/keepalive-gateway"
-  GATEWAY_UPSTREAM="${GATEWAY_UPSTREAM:-http://127.0.0.1:3002}" \
-  GATEWAY_NEWAPI_DB="${GATEWAY_NEWAPI_DB:-$RELAY_DIR/new-api-data/one-api.db}" \
-  GATEWAY_DOMAIN_SUFFIX=".${DOMAIN}" \
-  nohup "$RELAY_DIR/venv/bin/python" "$RELAY_DIR/keepalive-gateway/gateway.py" \
-    >"$RELAY_DIR/keepalive-gateway/gw.out.log" 2>"$RELAY_DIR/keepalive-gateway/gw.err.log" &
+if ! "$VENV_PY" -c "import fastapi, uvicorn, httpx" >/dev/null 2>&1; then
+  "$VENV_PY" -m pip install -q -r "$RELAY_DIR/requirements.txt"
 fi
 
-if [ -f "$RELAY_DIR/cloudflared/config.yml" ] && ! pgrep -f "run $TUNNEL_NAME" >/dev/null 2>&1; then
+if [ "${ENABLE_TAILSCALE:-1}" != "0" ] && command -v tailscaled >/dev/null 2>&1; then
+  if ! pgrep -x tailscaled >/dev/null 2>&1; then
+    mkdir -p "$RELAY_DIR/tailscale-state"
+    if [ "$(id -u)" -eq 0 ]; then
+      mkdir -p /run/tailscale
+      nohup tailscaled \
+        --state="$RELAY_DIR/tailscale-state/tailscaled.state" \
+        --socket=/run/tailscale/tailscaled.sock \
+        >"$RELAY_DIR/tailscale-state/tailscaled.log" 2>&1 &
+      sleep 2
+      tailscale up --hostname="${TS_HOSTNAME:-egg-relay}" >/dev/null 2>&1 || true
+    elif command -v sudo >/dev/null 2>&1; then
+      sudo mkdir -p /run/tailscale
+      sudo nohup tailscaled \
+        --state="$RELAY_DIR/tailscale-state/tailscaled.state" \
+        --socket=/run/tailscale/tailscaled.sock \
+        >"$RELAY_DIR/tailscale-state/tailscaled.log" 2>&1 &
+      sleep 2
+      sudo tailscale up --hostname="${TS_HOSTNAME:-egg-relay}" >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+GW_UPSTREAM="${GATEWAY_UPSTREAM:-http://127.0.0.1:${AI_PORT}}"
+if [ -d "$RELAY_DIR/aistudio-api" ] && { [ "${START_AISTUDIO:-0}" = "1" ] || [[ "$GW_UPSTREAM" == *"127.0.0.1:${AI_PORT}"* ]] || [[ "$GW_UPSTREAM" == *"localhost:${AI_PORT}"* ]]; }; then
+  if ! curl -sf "http://127.0.0.1:${AI_PORT}/health" >/dev/null 2>&1; then
+    echo "[start] 正在启动本地上游 aistudio-api (:$AI_PORT)..."
+    nohup bash "$RELAY_DIR/aistudio-api/start.sh" --port "$AI_PORT" \
+      >"$RELAY_DIR/aistudio-api/aistudio.out.log" 2>"$RELAY_DIR/aistudio-api/aistudio.err.log" &
+  fi
+fi
+
+if ! pgrep -f "$GW_DIR/gateway.py" >/dev/null 2>&1; then
+  echo "[start] 正在启动 Egg Relay 网关 (:$GW_PORT -> $GW_UPSTREAM)..."
+  cd "$GW_DIR"
+  GATEWAY_HOST="${GATEWAY_HOST:-127.0.0.1}" \
+  GATEWAY_PORT="$GW_PORT" \
+  GATEWAY_UPSTREAM="$GW_UPSTREAM" \
+  GATEWAY_UPSTREAM_API_KEY="${GATEWAY_UPSTREAM_API_KEY:-${AISTUDIO_WEB_PASSWORD:-}}" \
+  GATEWAY_DOMAIN_SUFFIX="${GATEWAY_DOMAIN_SUFFIX:-.${DOMAIN}}" \
+  nohup "$VENV_PY" "$GW_DIR/gateway.py" \
+    >"$GW_DIR/gw.out.log" 2>"$GW_DIR/gw.err.log" &
+fi
+
+CF_BIN=""
+if [ -x "$RELAY_DIR/bin/cloudflared" ]; then
+  CF_BIN="$RELAY_DIR/bin/cloudflared"
+elif command -v cloudflared >/dev/null 2>&1; then
+  CF_BIN="$(command -v cloudflared)"
+fi
+
+if [ -n "$CF_BIN" ] && [ -f "$RELAY_DIR/cloudflared/config.yml" ] && ! pgrep -f "run $TUNNEL_NAME" >/dev/null 2>&1; then
   rm -f "$RELAY_DIR/cloudflared/named.log"
-  nohup "$RELAY_DIR/bin/cloudflared" tunnel \
+  nohup "$CF_BIN" tunnel \
     --config "$RELAY_DIR/cloudflared/config.yml" \
     --logfile "$RELAY_DIR/cloudflared/named.log" \
     run "$TUNNEL_NAME" >/dev/null 2>&1 &

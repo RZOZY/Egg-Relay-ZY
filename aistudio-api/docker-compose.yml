@@ -3,19 +3,23 @@ services:
     build: .
     container_name: aistudio-api
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
-      - "8080:8080"    # API server
+      - "${AISTUDIO_BIND_HOST:-127.0.0.1}:${AISTUDIO_PORT:-8080}:8080"
     volumes:
-      - ./data:/app/data           # Account data, stats.json and rotator_state.json persistence
-      - ./config.yaml:/app/config.yaml  # Model configuration file
-      - ./.env:/app/.env:ro        # Environment config (read-only)
+      - ./data:/app/data
     environment:
+      - TZ=${TZ:-Asia/Shanghai}
       - AISTUDIO_PORT=8080
+      - AISTUDIO_HOST=0.0.0.0
       - AISTUDIO_DATA_DIR=/app/data
       - AISTUDIO_ACCOUNTS_DIR=/app/data/accounts
       - AISTUDIO_STATS_FILE=/app/data/stats.json
       - AISTUDIO_ROTATOR_STATE_FILE=/app/data/rotator_state.json
-      - AISTUDIO_CONFIG_FILE=/app/config.yaml
+      - AISTUDIO_CONFIG_FILE=/app/data/config.yaml
+      - AISTUDIO_WEB_PASSWORD=${AISTUDIO_WEB_PASSWORD:-}
+      - AISTUDIO_PROXY=${AISTUDIO_PROXY:-}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s

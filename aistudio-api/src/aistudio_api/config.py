@@ -11,8 +11,17 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# 加载 .env 文件（如果存在）
-load_dotenv()
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_DATA_DIR = _PROJECT_ROOT / "data"
+_DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config.yaml"
+_TEMPLATE_CONFIG_PATHS = (
+    _PROJECT_ROOT / "defaults" / "config.yaml",
+    _DEFAULT_CONFIG_PATH,
+)
+
+# 加载 .env 文件（优先当前工作目录，再兜底项目根目录）
+load_dotenv(override=False)
+load_dotenv(_PROJECT_ROOT / ".env", override=False)
 
 DEFAULT_TEXT_MODEL = os.getenv("AISTUDIO_DEFAULT_TEXT_MODEL", "gemini-3.7-flash")
 
@@ -53,15 +62,6 @@ def _load_dump_to_file_env() -> bool:
     if val is None:
         return False
     return val.strip().lower() in ("1", "true", "yes", "on", "dump", "y", "t")
-
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_DEFAULT_DATA_DIR = _PROJECT_ROOT / "data"
-_DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config.yaml"
-_TEMPLATE_CONFIG_PATHS = (
-    _PROJECT_ROOT / "defaults" / "config.yaml",
-    _DEFAULT_CONFIG_PATH,
-)
 
 
 def resolve_config_file(config_path: str | os.PathLike[str] | None = None) -> Path:
@@ -133,7 +133,12 @@ def discover_auth_file() -> str | None:
     if override:
         return override
 
-    for root in _AUTH_SEARCH_ROOTS:
+    roots = list(_AUTH_SEARCH_ROOTS)
+    env_data_dir = (os.getenv("AISTUDIO_DATA_DIR") or "").strip()
+    if env_data_dir:
+        roots.insert(0, Path(env_data_dir))
+
+    for root in roots:
         if not root.is_dir():
             continue
         # 优先从 registry.json 读取活跃账号

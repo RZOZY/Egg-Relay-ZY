@@ -6,6 +6,7 @@
 .admin_password
 */.admin_secret
 */.admin_password
+gateway/current-slug.txt
 
 # Databases & runtime data
 *.db

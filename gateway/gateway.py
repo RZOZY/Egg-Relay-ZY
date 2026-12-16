@@ -1,7 +1,7 @@
 """保活网关 + 按 (API Key, 模型) 缓存 —— 解决 Cloudflare 100 秒超时与缓存串号。
 
 位置：
-    朋友 → CF → cloudflared → 本网关 :3001 → New API :3002 → aistudio-api :8080
+    下游客户端 → CF / 本地直连 → 本网关 :3001 → aistudio-api :8080
 
 一、保活（解决 CF 免费版 100 秒无数据 524）
     抗截断模式下上游生成期间一个字节都不发，实测首字 90~135 秒。
@@ -18,7 +18,7 @@
         默认只存不重放；重放必须显式 arm，一次性、带 TTL。
 
 环境变量：
-    GATEWAY_UPSTREAM   上游，默认 http://127.0.0.1:3002
+    GATEWAY_UPSTREAM   上游，默认 http://127.0.0.1:8080
     GATEWAY_GRACE      非流式先直等秒数，默认 10
     GATEWAY_INTERVAL   心跳间隔秒数，默认 10（必须 < CF 的 100）
     GATEWAY_CACHE      缓存开关，默认开（见 cache_store.py）
@@ -30,11 +30,14 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -49,6 +52,19 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+
+_GATEWAY_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _GATEWAY_DIR.parent
+if str(_GATEWAY_DIR) not in sys.path:
+    sys.path.insert(0, str(_GATEWAY_DIR))
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(_REPO_ROOT / ".env", override=False)
+    load_dotenv(_GATEWAY_DIR / ".env", override=False)
+except ImportError:
+    pass
 
 import admin_ui
 import cache_store
@@ -67,6 +83,9 @@ def _upstream_headers(headers: dict[str, str]) -> dict[str, str]:
     out = dict(headers)
     out["X-Relay-Source"] = "sumo-gateway"
     if UPSTREAM_API_KEY:
+        for k in list(out.keys()):
+            if k.lower() in ("authorization", "x-api-key", "x-goog-api-key"):
+                out.pop(k, None)
         out["Authorization"] = f"Bearer {UPSTREAM_API_KEY}"
     return out
 
@@ -132,26 +151,37 @@ def _ensure_stream_usage(body: bytes) -> bytes:
     except Exception:
         return body
 
+def _normalize_domain_suffix(raw: str) -> str:
+    val = (raw or "").strip().lower()
+    if not val:
+        return ".example.com"
+    return val if val.startswith(".") else "." + val
+
+
 # 当天放行的朋友子域名 slug（改这个文件即生效，不用重启隧道）
 SLUG_FILE = Path(
-    os.getenv("GATEWAY_SLUG_FILE", str(Path(__file__).resolve().parent / "current-slug.txt"))
+    os.getenv("GATEWAY_SLUG_FILE", str(_GATEWAY_DIR / "current-slug.txt"))
 )
-DOMAIN_SUFFIX = os.getenv("GATEWAY_DOMAIN_SUFFIX", ".example.com").lower()
+DOMAIN_SUFFIX = _normalize_domain_suffix(
+    os.getenv("GATEWAY_DOMAIN_SUFFIX", ".example.com")
+)
 # 管理后台子域名，不受 slug 限制
 ADMIN_SLUG = os.getenv("GATEWAY_ADMIN_SLUG", "admin").lower()
+GATEWAY_PORT = int(os.getenv("GATEWAY_PORT", "3001"))
 
 # 方案 B：朋友入口走 Cloudflare 临时域名（quick tunnel），管理后台仍用固定域名
 QUICK_URL_FILE = Path(
-    os.getenv("GATEWAY_QUICK_URL_FILE", "./cloudflared/current-url.txt")
+    os.getenv("GATEWAY_QUICK_URL_FILE", str(_REPO_ROOT / "cloudflared" / "current-url.txt"))
 )
 QUICK_LOG_FILE = Path(
-    os.getenv("GATEWAY_QUICK_LOG_FILE", "./cloudflared/quick-gw.log")
+    os.getenv("GATEWAY_QUICK_LOG_FILE", str(_REPO_ROOT / "cloudflared" / "quick-gw.log"))
 )
 CLOUDFLARED_EXE = Path(
     os.getenv("GATEWAY_CLOUDFLARED_EXE", "cloudflared")
 )
-QUICK_TUNNEL_TARGET = "http://127.0.0.1:3001"
+QUICK_TUNNEL_TARGET = f"http://127.0.0.1:{GATEWAY_PORT}"
 _QUICK_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+_QUICK_PROC: subprocess.Popen[bytes] | None = None
 
 _HOP = {
     "host", "content-length", "connection", "keep-alive", "transfer-encoding",
@@ -199,6 +229,7 @@ async def _startup() -> None:
 async def _shutdown() -> None:
     # 停机前强制落盘，别把最近 1 秒的日志丢了
     log_store.save(force=True)
+    _stop_quick_tunnels()
     if _client is not None:
         await _client.aclose()
 
@@ -818,10 +849,26 @@ f.onsubmit=async function(e){
 </html>"""
 
 
+def _is_literal_ip(host: str) -> bool:
+    clean = (host or "").strip().strip("[]")
+    if not clean:
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
+
+
 def _is_admin_entry(request: Request) -> bool:
     host = _host_of(request)
-    if not _is_public(request) and host in ("127.0.0.1", "localhost", "::1"):
-        return True
+    if not _is_public(request):
+        if host in ("127.0.0.1", "localhost", "::1") or _is_literal_ip(host):
+            return True
+        if host and not host.endswith(".trycloudflare.com"):
+            slug = _slug_of(host)
+            if not slug or slug == ADMIN_SLUG:
+                return True
     slug = _slug_of(host)
     return slug == ADMIN_SLUG or host == DOMAIN_SUFFIX.lstrip(".")
 
@@ -1259,7 +1306,19 @@ async def slug_get(request: Request) -> Response:
         cur = SLUG_FILE.read_text(encoding="utf-8").strip()
     except Exception:
         cur = ""
-    return JSONResponse({"success": True, "slug": cur})
+    fixed_url = (
+        f"https://{cur}{DOMAIN_SUFFIX}/v1"
+        if cur and DOMAIN_SUFFIX and DOMAIN_SUFFIX != ".example.com"
+        else ""
+    )
+    return JSONResponse(
+        {
+            "success": True,
+            "slug": cur,
+            "domain_suffix": DOMAIN_SUFFIX,
+            "url": fixed_url,
+        }
+    )
 
 
 @app.post("/__gateway/slug")
@@ -1279,6 +1338,7 @@ async def slug_set(request: Request) -> Response:
             status_code=400,
         )
     try:
+        SLUG_FILE.parent.mkdir(parents=True, exist_ok=True)
         SLUG_FILE.write_text(slug, encoding="ascii")
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"success": False, "message": f"写入失败: {exc}"}, status_code=500)
@@ -1288,28 +1348,71 @@ async def slug_set(request: Request) -> Response:
 # ------------------------------------------------------------------ 临时域名（quick tunnel）
 
 
+def _resolve_cloudflared_exe() -> str | None:
+    raw = str(CLOUDFLARED_EXE).strip()
+    if not raw:
+        return None
+    cand = Path(raw)
+    if cand.is_file():
+        return str(cand)
+    if any(sep in raw for sep in ("/", "\\")):
+        return None
+    return shutil.which(raw)
+
+
 def _stop_quick_tunnels() -> None:
-    """只杀带 --url http://127.0.0.1:3001 的 cloudflared，绝不碰 egg-relay 命名隧道。"""
-    if os.name != "nt":
-        return
-    script = (
-        "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | "
-        "Where-Object { $_.CommandLine -like '*--url http://127.0.0.1:3001*' "
-        "-and $_.CommandLine -notlike '*egg-relay*' } | "
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-    )
-    try:
-        subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            timeout=15,
+    """只停止本网关启动的 quick tunnel（--url），绝不碰命名隧道。"""
+    global _QUICK_PROC
+    if _QUICK_PROC is not None:
+        try:
+            if _QUICK_PROC.poll() is None:
+                _QUICK_PROC.terminate()
+                try:
+                    _QUICK_PROC.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    _QUICK_PROC.kill()
+        except Exception:
+            pass
+        _QUICK_PROC = None
+
+    if os.name == "nt":
+        script = (
+            "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | "
+            f"Where-Object {{ $_.CommandLine -like '*--url {QUICK_TUNNEL_TARGET}*' "
+            "-and $_.CommandLine -notlike '*tunnel*run*' } | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
         )
-    except Exception:
-        pass
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                timeout=15,
+            )
+        except Exception:
+            pass
+    else:
+        pkill_bin = shutil.which("pkill")
+        if pkill_bin:
+            try:
+                subprocess.run(
+                    [pkill_bin, "-f", f"cloudflared.*--url {QUICK_TUNNEL_TARGET}"],
+                    capture_output=True,
+                    timeout=5,
+                )
+            except Exception:
+                pass
 
 
-def _start_quick_tunnel() -> None:
+def _start_quick_tunnel() -> tuple[bool, str]:
     """清空代理变量后后台拉起 quick tunnel，日志写进 QUICK_LOG_FILE。"""
+    global _QUICK_PROC
+    exe = _resolve_cloudflared_exe()
+    if not exe:
+        return (
+            False,
+            "未检测到 cloudflared 可执行文件，请先安装 cloudflared（或设置环境变量 GATEWAY_CLOUDFLARED_EXE）。",
+        )
+
     env = os.environ.copy()
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                 "http_proxy", "https_proxy", "all_proxy"):
@@ -1320,29 +1423,46 @@ def _start_quick_tunnel() -> None:
         QUICK_LOG_FILE.write_text("", encoding="utf-8")
     except Exception:
         pass
-    subprocess.Popen(
-        [
-            str(CLOUDFLARED_EXE),
-            "tunnel",
-            "--no-autoupdate",
-            "--edge-ip-version", "4",
-            "--protocol", "http2",
-            "--logfile", str(QUICK_LOG_FILE),
-            "--url", QUICK_TUNNEL_TARGET,
-        ],
-        cwd=str(CLOUDFLARED_EXE.parent),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+
+    popen_kwargs: dict[str, Any] = {
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    exe_path = Path(exe)
+    if exe_path.parent.is_dir():
+        popen_kwargs["cwd"] = str(exe_path.parent)
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        _QUICK_PROC = subprocess.Popen(
+            [
+                exe,
+                "tunnel",
+                "--no-autoupdate",
+                "--edge-ip-version", "4",
+                "--protocol", "http2",
+                "--logfile", str(QUICK_LOG_FILE),
+                "--url", QUICK_TUNNEL_TARGET,
+            ],
+            **popen_kwargs,
+        )
+    except OSError as exc:
+        _QUICK_PROC = None
+        return False, f"启动 cloudflared 失败: {exc}"
+    return True, ""
 
 
 def _wait_quick_url(timeout: float = 20.0) -> str:
     """从 quick tunnel 日志里等出 https://xxx.trycloudflare.com 并原子落盘。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if _QUICK_PROC is not None and _QUICK_PROC.poll() is not None:
+            break
         try:
             text = QUICK_LOG_FILE.read_text(encoding="utf-8", errors="ignore")
         except Exception:
@@ -1362,10 +1482,15 @@ def _wait_quick_url(timeout: float = 20.0) -> str:
     return ""
 
 
-def _rotate_quick_tunnel() -> str:
+def _rotate_quick_tunnel() -> tuple[str, str]:
     _stop_quick_tunnels()
-    _start_quick_tunnel()
-    return _wait_quick_url(20.0)
+    ok, err = _start_quick_tunnel()
+    if not ok:
+        return "", err
+    url = _wait_quick_url(20.0)
+    if not url:
+        return "", f"20 秒内没拿到新临时地址，请查看日志：{QUICK_LOG_FILE}"
+    return url, ""
 
 
 @app.get("/__gateway/quick-url")
@@ -1386,15 +1511,10 @@ async def quick_url_rotate(request: Request) -> Response:
         return JSONResponse({"error": "not found"}, status_code=404)
     if not _admin_cookie_ok(request):
         return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
-    url = await asyncio.to_thread(_rotate_quick_tunnel)
+    url, err = await asyncio.to_thread(_rotate_quick_tunnel)
     if not url:
-        return JSONResponse(
-            {
-                "success": False,
-                "message": f"20 秒内没拿到新临时地址，请查看日志：{QUICK_LOG_FILE}",
-            },
-            status_code=504,
-        )
+        status = 503 if "未检测到 cloudflared" in err or "启动 cloudflared 失败" in err else 504
+        return JSONResponse({"success": False, "message": err}, status_code=status)
     return JSONResponse({"success": True, "url": url, "api_url": f"{url}/v1"})
 
 
@@ -3315,7 +3435,7 @@ if __name__ == "__main__":
     uvicorn.run(
         app,
         host=os.getenv("GATEWAY_HOST", "127.0.0.1"),
-        port=int(os.getenv("GATEWAY_PORT", "3001")),
+        port=GATEWAY_PORT,
         log_level=os.getenv("GATEWAY_LOG_LEVEL", "info"),
         access_log=False,
     )

@@ -1,1 +1,1 @@
-# Keeper package for Sumo Relay.
+# Keeper package for Egg Relay.

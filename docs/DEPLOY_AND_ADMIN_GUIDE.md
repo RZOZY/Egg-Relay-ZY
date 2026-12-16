@@ -41,23 +41,15 @@ cd egg-relay
 ```
 
 ### 2. 部署本地反代 `aistudio-api`（运行在有代理、可访问 Google 的本机）
-1. 进入 `aistudio-api/`，创建虚拟环境并安装依赖：
-   ```bash
-   cd aistudio-api
-   python -m venv .venv
-   # Windows: .venv\Scripts\activate
-   # Linux/macOS: source .venv/bin/activate
-   pip install -e .
-   ```
-2. 配置环境变量（复制 `.env.example` 为 `.env`）：
+1. 进入 `aistudio-api/`，配置环境变量（复制 `.env.example` 为 `.env`）：
    - `AISTUDIO_PORT=8080`
    - `AISTUDIO_WEB_PASSWORD=<你的后台管理密码>`
    - `AISTUDIO_PROXY=<你的本地 HTTP/SOCKS5 代理，如 http://127.0.0.1:7890>`
-3. 启动服务：
-   ```bash
-   python main.py server --port 8080
-   ```
-4. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
+2. 一键初始化依赖、编译 `waa-signer` 签名器并启动服务（推荐）：
+   - **Windows**：运行 `.\start.bat`（或双击 `start-gui.bat`）
+   - **Linux / macOS / Termux**：运行 `bash start.sh`
+   > 说明：`aistudio-api` 运行 AI Studio 请求需要本地编译的 `waa-signer` 签名器。上述一键脚本会自动安装 Python/`uv`/Go/Zig 并完成编译；如需手工安装，请先执行 `pip install -e .` 后再运行 `waa-signer\build.ps1`（Windows）或 `bash waa-signer/build.sh`（Linux/macOS）。
+3. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
    - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，详见下方「Cookie 获取与账号导入详解」。
    - **系统与模型配置**：
      - 在 **API 密钥管理** 中新建至少 1 个上游密钥（供云端网关调用），可按密钥单独开关 **允许搜索 / 禁止搜索**。
@@ -106,18 +98,22 @@ python3 gateway.py
 ```
 
 #### 方式 B：Docker Compose
-在项目根目录配置 `.env` 后执行：
+在项目根目录 `cp .env.example .env` 后按场景执行：
 ```bash
+# 全栈模式（同时启动 aistudio-api + gateway）
 docker compose up -d --build
+
+# 混合模式（aistudio-api 在本地运行，Docker 内只启动 gateway；需在 .env 配置 GATEWAY_UPSTREAM）
+docker compose up -d --build gateway
 ```
 常用环境变量说明：
 | 变量名 | 说明 | 默认值 |
 |---|---|---|
-| `GATEWAY_UPSTREAM` | 上游 `aistudio-api` 地址 | `http://127.0.0.1:8080` |
-| `GATEWAY_UPSTREAM_API_KEY` | 请求上游时自动替换的 API Key | 空 |
-| `GATEWAY_ADMIN_PASSWORD` | `/admin` 管理后台登录密码 | `<GATEWAY_ADMIN_PASSWORD>`（也可写进 `gateway/cache/.admin_password`） |
+| `GATEWAY_UPSTREAM` | 上游 `aistudio-api` 地址 | Compose 默认 `http://aistudio-api:8080`，直接运行 `gateway.py` 默认 `http://127.0.0.1:8080` |
+| `GATEWAY_UPSTREAM_API_KEY` | 请求上游时自动替换的 API Key | Compose 默认复用 `AISTUDIO_WEB_PASSWORD`，直接运行默认空 |
+| `GATEWAY_ADMIN_PASSWORD` | `/admin` 管理后台登录密码 | 留空时首次启动自动生成随机密码并保存在 `gateway/cache/.admin_password` |
 | `GATEWAY_DOMAIN_SUFFIX` | 朋友子域名后缀（如 `.example.com`） | `.example.com` |
-| `GATEWAY_HOST` / `GATEWAY_PORT` | 监听地址与端口 | `127.0.0.1` / `3001` |
+| `GATEWAY_HOST` / `GATEWAY_PORT` | 监听地址与端口 | 直接运行 `127.0.0.1` / `3001`（Compose 容器内自动 `0.0.0.0`） |
 | `GATEWAY_MODEL_ERR_THRESHOLD` | 连续报错触发冷却的次数阈值 | `3` |
 | `GATEWAY_MODEL_ERR_WINDOW` | 连续报错统计窗口（秒） | `120` |
 | `GATEWAY_MODEL_COOLDOWN_SEC` | 触发熔断后的冷却禁用时长（秒） | `300` |
@@ -135,8 +131,8 @@ InstaBox 支持两种部署方式：
 仓库内已自带完整的保活与自动续期脚本，**无需一直挂着浏览器网页**，按下面配置即可全自动运行：
 
 1. **InstaBox 持久化目录（`/data/relay/`）**：
-   - 将 `gateway/`（`gateway.py`、`admin_ui.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`cloudflared` 与 Tailscale 状态目录都放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
-   - 在 `/data/relay/start.sh` 中按顺序拉起：`tailscaled` → `gateway.py` → `cloudflared tunnel ... run`。
+   - 将仓库中的 `gateway/`（`gateway.py`、`admin_ui.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`requirements.txt` 与 `scripts/linux/start.sh`（放置为 `/data/relay/start.sh`），连同 `cloudflared/` 与 `tailscale-state/` 放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
+   - `/data/relay/start.sh` 会自动按顺序检测并拉起：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py` → `cloudflared tunnel ... run`。
 2. **本地保活守护配置（`.env`）**：
    在仓库根目录 `.env` 中填入：
    ```env

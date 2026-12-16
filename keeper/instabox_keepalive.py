@@ -21,7 +21,9 @@ import httpx
 try:
     from dotenv import load_dotenv
 
-    load_dotenv()
+    _REPO_ROOT = Path(__file__).resolve().parents[1]
+    load_dotenv(_REPO_ROOT / ".env", override=False)
+    load_dotenv(override=False)
 except ImportError:
     pass
 
@@ -115,16 +117,45 @@ def wait_for_state(
     raise TimeoutError(f"Timed out waiting for {target_states}, last={last_state}")
 
 
+def _is_placeholder(val: str) -> bool:
+    low = (val or "").strip().lower()
+    return not low or low.startswith(("ibk_your_", "m_your_", "replace_with", "your_"))
+
+
 def ensure_relay_started(client: httpx.Client) -> None:
-    res = exec_cmd(
-        client,
-        "curl -sf http://127.0.0.1:3001/__gateway/health >/dev/null && "
-        "curl -sf http://127.0.0.1:3002/api/status >/dev/null && "
-        "pgrep -x cloudflared >/dev/null && "
-        "tailscale status >/dev/null 2>&1 && echo ALL_OK || "
-        "(bash /data/relay/start.sh && sleep 3 && echo RESTARTED)",
-        timeout=60,
-    )
+    gw_port = int(os.getenv("GATEWAY_PORT", "3001"))
+    ai_port = int(os.getenv("AISTUDIO_PORT", "8080"))
+    remote_dir = os.getenv("KEEPALIVE_REMOTE_DIR", "/data/relay").rstrip("/")
+    start_cmd = os.getenv("KEEPALIVE_REMOTE_START_CMD", f"bash {remote_dir}/start.sh")
+
+    check_aistudio = os.getenv("KEEPALIVE_CHECK_AISTUDIO", "").strip().lower()
+    check_cf = os.getenv("KEEPALIVE_CHECK_CLOUDFLARED", "").strip().lower()
+    check_ts = os.getenv("KEEPALIVE_CHECK_TAILSCALE", "").strip().lower()
+
+    checks = [f"curl -sf http://127.0.0.1:{gw_port}/__gateway/health >/dev/null"]
+    if check_aistudio in {"1", "true", "yes"}:
+        checks.append(f"curl -sf http://127.0.0.1:{ai_port}/health >/dev/null")
+    elif check_aistudio not in {"0", "false", "no"}:
+        checks.append(
+            f"( [ ! -d '{remote_dir}/aistudio-api' ] || curl -sf http://127.0.0.1:{ai_port}/health >/dev/null )"
+        )
+
+    if check_cf in {"1", "true", "yes"}:
+        checks.append("pgrep -x cloudflared >/dev/null")
+    elif check_cf not in {"0", "false", "no"}:
+        checks.append(
+            f"( [ ! -f '{remote_dir}/cloudflared/config.yml' ] || pgrep -x cloudflared >/dev/null )"
+        )
+
+    if check_ts in {"1", "true", "yes"}:
+        checks.append("tailscale status >/dev/null 2>&1")
+    elif check_ts not in {"0", "false", "no"}:
+        checks.append(
+            f"( [ ! -d '{remote_dir}/tailscale-state' ] || tailscale status >/dev/null 2>&1 )"
+        )
+
+    probe = " && ".join(checks) + f" && echo ALL_OK || ({start_cmd} && sleep 3 && echo RESTARTED)"
+    res = exec_cmd(client, probe, timeout=60)
     out = (res.get("stdout") or "").strip()
     log.info("relay check: %s", out or f"exit={res.get('exitCode')}")
 
@@ -169,8 +200,10 @@ def ping_public() -> None:
 
 
 def main() -> None:
-    if not API_KEY or not MACHINE_ID:
-        raise SystemExit("Missing INSTABOX_API_KEY or INSTABOX_MACHINE_ID in environment / .env")
+    if _is_placeholder(API_KEY) or _is_placeholder(MACHINE_ID):
+        raise SystemExit(
+            "Missing or placeholder INSTABOX_API_KEY / INSTABOX_MACHINE_ID in environment / .env"
+        )
 
     log.info("instabox-keepalive started for machine=%s", MACHINE_ID)
     last_ping_at = 0.0
