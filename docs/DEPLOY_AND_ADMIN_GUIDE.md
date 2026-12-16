@@ -58,12 +58,32 @@ cd egg-relay
    python main.py server --port 8080
    ```
 4. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
-   - **账号管理**：导入 Google AI Studio Cookie（或使用仓库内 `extension/edge-cookie-sync` 浏览器扩展自动同步），启用账号。
+   - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，详见下方「Cookie 获取与账号导入详解」。
    - **系统与模型配置**：
      - 在 **API 密钥管理** 中新建至少 1 个上游密钥（供云端网关调用），可按密钥单独开关 **允许搜索 / 禁止搜索**。
      - 按需调整 **模型白名单**（默认已包含 `gemini-3.1-flash-lite`、`gemini-3.8-flash`、`gemini-4-argon`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`）、**思考深度**、**联网搜索总开关**。
    - **模型额度总量**：左侧可查看所有已启用账号汇总后的每个模型每日总量与剩余次数/Token（北京时间 16:00 重置）。
    - **独立上游**（可选）：可接入其他 OpenAI 兼容中转站，按前缀路由并严格限制并发数。
+
+#### Cookie 获取与账号导入详解（本地反代必看）
+
+Google AI Studio 鉴权依赖 `HttpOnly` 关键 Cookie（如 `__Secure-1PSID`、`__Secure-1PSIDTS`、`LSID` 等），普通网页控制台 JS 无法直接读取，推荐优先使用仓库自带的 Edge 扩展自动获取：
+
+1. **方式一：Edge 扩展一键获取 + 后台自动保活（推荐）**
+   - **安装扩展**：
+     1. 打开 Microsoft Edge 浏览器，地址栏输入 `edge://extensions/` 并回车；
+     2. 打开右上角/左侧的 **「开发人员模式」** 开关；
+     3. 点击 **「加载解压缩的扩展」**，选择本仓库内的 `extension/edge-cookie-sync` 目录。
+   - **使用步骤**：
+     1. 先在 Edge 中打开并登录 `https://aistudio.google.com/`（支持同浏览器多账号 `u/0`、`u/1`、`u/2`...）；
+     2. 确保本地反代 `aistudio-api` 已在 `http://127.0.0.1:8080` 运行（如果已在 Edge 登录过一次 `8080` 后台，扩展会自动读取后台凭据，也可在扩展弹窗内手动填写后台密码）；
+     3. 点击浏览器右上角 **AI Studio Proxy Cookie Sync** 扩展图标，点击 **「一键获取并导入全部账号」**；
+     4. 扩展会自动探测当前浏览器登录的所有 Google 账号、邮箱及订阅等级（Pro / Ultra / Free），直接导入或原地更新号池。
+   - **后台自动续期与自愈**：安装后扩展会每分钟只读巡检号池状态，当检测到短效 `__Secure-1PSIDTS` 过期、旋转 Cookie 变更或无 429 冷却时的 90 分钟预保活，会自动静默刷新或后台临时刷新页面并重新同步 Cookie，**无需人工反复复制粘贴**。
+
+2. **方式二：手动导出 Cookie 导入（备用）**
+   - 如果不使用 Edge 扩展，可安装支持导出 `HttpOnly` 的 Cookie 管理扩展（如 Cookie-Editor），在 `https://aistudio.google.com/` 页面导出完整 Cookie JSON（需确保包含 `HttpOnly` 字段及 `accounts.google.com` 域关键 Cookie）；
+   - 打开 `http://127.0.0.1:8080` → **「账号管理」** → 点击导入/新增账号，粘贴 Cookie 内容并启用账号即可。
 
 ### 3. 打通内网穿透（Tailscale）
 1. 在运行 `aistudio-api` 的本机与云端中转机分别安装并登录同一 Tailscale 账号。
