@@ -1,0 +1,585 @@
+"""Multiple independent OpenAI-compatible upstreams with per-upstream concurrency limits."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import time
+import uuid
+import weakref
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from aistudio_api.config import resolve_data_dir
+from aistudio_api.infrastructure.utils.common import atomic_write_json
+from aistudio_api.infrastructure.utils.logger import get_logger
+
+logger = get_logger("moon_upstream")
+
+DEFAULT_BASE_URL = ""
+DEFAULT_API_KEY = ""
+DEFAULT_PREFIX = "up-"
+DEFAULT_MODELS: tuple[str, ...] = ()
+_MODEL_CACHE_TTL = 300.0
+_cfg_lock = threading.Lock()
+_upstreams_cache: list[dict[str, Any]] | None = None
+_model_cache: dict[str, tuple[float, list[str]]] = {}
+_stats_map: dict[str, dict[str, Any]] = {}
+
+_semaphores: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+
+
+def _storage_path() -> Path:
+    return resolve_data_dir() / "independent_upstreams.json"
+
+
+def _legacy_moon_path() -> Path:
+    return resolve_data_dir() / "moon_upstream.json"
+
+
+def _default_moon_entry() -> dict[str, Any]:
+    enabled_raw = os.getenv("AISTUDIO_MOON_ENABLED", "1").strip().lower()
+    try:
+        conc = max(1, int(os.getenv("AISTUDIO_MOON_MAX_CONCURRENCY", "1")))
+    except ValueError:
+        conc = 1
+    return {
+        "id": "moon",
+        "name": "moon",
+        "enabled": enabled_raw not in {"0", "false", "no", "off"},
+        "base_url": os.getenv("AISTUDIO_MOON_BASE_URL", DEFAULT_BASE_URL).strip().rstrip("/"),
+        "api_key": os.getenv("AISTUDIO_MOON_API_KEY", DEFAULT_API_KEY).strip(),
+        "prefix": os.getenv("AISTUDIO_MOON_PREFIX", DEFAULT_PREFIX),
+        "max_concurrency": conc,
+    }
+
+
+def _normalize_entry(raw: dict[str, Any], fallback_id: str | None = None) -> dict[str, Any]:
+    uid = str(raw.get("id") or fallback_id or uuid.uuid4().hex[:8]).strip()
+    prefix = str(raw.get("prefix") if raw.get("prefix") is not None else "").strip()
+    name = str(raw.get("name") or prefix.rstrip("-") or uid).strip()
+    try:
+        conc = max(1, int(raw.get("max_concurrency") or 1))
+    except (TypeError, ValueError):
+        conc = 1
+    return {
+        "id": uid,
+        "name": name,
+        "enabled": bool(raw.get("enabled", True)),
+        "base_url": str(raw.get("base_url") or "").strip().rstrip("/"),
+        "api_key": str(raw.get("api_key") or "").strip(),
+        "prefix": prefix,
+        "max_concurrency": conc,
+    }
+
+
+def load_upstreams() -> list[dict[str, Any]]:
+    global _upstreams_cache
+    with _cfg_lock:
+        if _upstreams_cache is not None:
+            return [dict(x) for x in _upstreams_cache]
+
+    path = _storage_path()
+    items: list[dict[str, Any]] | None = None
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            raw_list = data.get("upstreams") if isinstance(data, dict) else data
+            if isinstance(raw_list, list):
+                items = [_normalize_entry(x) for x in raw_list if isinstance(x, dict)]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取 independent_upstreams.json 失败: %s", exc)
+
+    if items is None:
+        items = []
+
+    with _cfg_lock:
+        _upstreams_cache = [dict(x) for x in items]
+    return [dict(x) for x in items]
+
+
+def _save_upstreams(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    global _upstreams_cache
+    normalized = [_normalize_entry(x) for x in items]
+    atomic_write_json(_storage_path(), {"upstreams": normalized})
+    with _cfg_lock:
+        _upstreams_cache = [dict(x) for x in normalized]
+    _semaphores.clear()
+    return [dict(x) for x in normalized]
+
+
+def _get_stats(uid: str) -> dict[str, Any]:
+    s = _stats_map.get(uid)
+    if s is None:
+        s = {
+            "in_flight": 0,
+            "total_requests": 0,
+            "success_count": 0,
+            "error_count": 0,
+            "last_latency_ms": None,
+            "last_error": "",
+        }
+        _stats_map[uid] = s
+    return s
+
+
+def _mask_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 10:
+        return "*" * len(key)
+    return f"{key[:6]}...{key[-4:]}"
+
+
+def _get_semaphore(upstream: dict[str, Any]) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    per_loop = _semaphores.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _semaphores[loop] = per_loop
+    uid = upstream["id"]
+    sem = per_loop.get(uid)
+    if sem is None:
+        sem = asyncio.Semaphore(max(1, int(upstream.get("max_concurrency") or 1)))
+        per_loop[uid] = sem
+    return sem
+
+
+def match_upstream(model: str) -> dict[str, Any] | None:
+    """Match an enabled independent upstream by longest prefix."""
+    text = model or ""
+    candidates = [
+        u for u in load_upstreams()
+        if u.get("enabled") and u.get("prefix") and text.startswith(u["prefix"])
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda u: len(u["prefix"]), reverse=True)
+    return candidates[0]
+
+
+def _default_models_for(upstream: dict[str, Any]) -> list[str]:
+    prefix = upstream.get("prefix") or ""
+    if upstream.get("id") == "moon" or prefix == "moon-":
+        raw = os.getenv("AISTUDIO_MOON_MODELS", "").strip()
+        bases = [m.strip() for m in raw.split(",") if m.strip()] if raw else list(DEFAULT_MODELS)
+        return [m if m.startswith(prefix) else f"{prefix}{m}" for m in bases]
+    return []
+
+
+async def fetch_upstream_models(
+    upstream: dict[str, Any], *, force: bool = False
+) -> list[str]:
+    if not upstream.get("enabled"):
+        return []
+    uid = upstream["id"]
+    prefix = upstream.get("prefix") or ""
+    if uid == "moon" and os.getenv("AISTUDIO_MOON_MODELS", "").strip():
+        return _default_models_for(upstream)
+
+    now = time.monotonic()
+    cached = _model_cache.get(uid)
+    if not force and cached and (now - cached[0]) < _MODEL_CACHE_TTL:
+        return list(cached[1])
+
+    base_url = str(upstream.get("base_url") or "").rstrip("/")
+    api_key = str(upstream.get("api_key") or "")
+    if not base_url:
+        return _default_models_for(upstream)
+
+    url = f"{base_url}/v1/models"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            data = resp.json().get("data") or []
+        bases: list[str] = []
+        for item in data:
+            mid = str(item.get("id") or "").strip() if isinstance(item, dict) else ""
+            if not mid or mid.startswith(("流式扛截断-", "抗截断-", "续写-")):
+                continue
+            prefixed = mid if (not prefix or mid.startswith(prefix)) else f"{prefix}{mid}"
+            if prefixed not in bases:
+                bases.append(prefixed)
+        if bases:
+            _model_cache[uid] = (now, bases)
+            return list(bases)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("拉取独立上游 [%s] 模型失败: %s", upstream.get("name"), exc)
+        if force:
+            raise
+
+    if cached:
+        return list(cached[1])
+    return _default_models_for(upstream)
+
+
+async def fetch_all_prefixed_models(*, force: bool = False) -> list[tuple[dict[str, Any], str]]:
+    enabled = [u for u in load_upstreams() if u.get("enabled")]
+    if not enabled:
+        return []
+    lists = await asyncio.gather(
+        *(fetch_upstream_models(u, force=force) for u in enabled),
+        return_exceptions=True,
+    )
+    out: list[tuple[dict[str, Any], str]] = []
+    for u, res in zip(enabled, lists):
+        if isinstance(res, list):
+            for mid in res:
+                out.append((u, mid))
+    return out
+
+
+def _to_ui_item(u: dict[str, Any]) -> dict[str, Any]:
+    uid = u["id"]
+    cached = _model_cache.get(uid)
+    models = list(cached[1]) if cached else _default_models_for(u)
+    return {
+        "id": uid,
+        "name": u["name"],
+        "enabled": u["enabled"],
+        "base_url": u["base_url"],
+        "api_key_masked": _mask_key(u["api_key"]),
+        "has_api_key": bool(u["api_key"]),
+        "prefix": u["prefix"],
+        "max_concurrency": u["max_concurrency"],
+        "models": models,
+        "stats": dict(_get_stats(uid)),
+    }
+
+
+def list_ui_upstreams() -> list[dict[str, Any]]:
+    return [_to_ui_item(u) for u in load_upstreams()]
+
+
+def create_upstream(data: dict[str, Any]) -> dict[str, Any]:
+    items = load_upstreams()
+    prefix = str(data.get("prefix") or "").strip()
+    if not prefix:
+        raise ValueError("模型前缀不能为空（例如 foo-）")
+    if any(u.get("prefix") == prefix for u in items):
+        raise ValueError(f"模型前缀 {prefix} 已存在")
+    base_url = str(data.get("base_url") or "").strip().rstrip("/")
+    if not base_url:
+        raise ValueError("Base URL 不能为空")
+    uid = uuid.uuid4().hex[:8]
+    entry = _normalize_entry({**data, "id": uid}, fallback_id=uid)
+    items.append(entry)
+    _save_upstreams(items)
+    return _to_ui_item(entry)
+
+
+def update_upstream(uid: str, patch: dict[str, Any]) -> dict[str, Any]:
+    items = load_upstreams()
+    idx = next((i for i, u in enumerate(items) if u["id"] == uid), None)
+    if idx is None:
+        raise KeyError(f"未找到上游 {uid}")
+    cur = dict(items[idx])
+    if "name" in patch and patch["name"] is not None:
+        cur["name"] = str(patch["name"]).strip() or cur["name"]
+    if "enabled" in patch and patch["enabled"] is not None:
+        cur["enabled"] = bool(patch["enabled"])
+    if "base_url" in patch and patch["base_url"] is not None:
+        cur["base_url"] = str(patch["base_url"]).strip().rstrip("/")
+    if "api_key" in patch and patch["api_key"] is not None:
+        k = str(patch["api_key"]).strip()
+        if k and "*" not in k:
+            cur["api_key"] = k
+    if "prefix" in patch and patch["prefix"] is not None:
+        new_prefix = str(patch["prefix"]).strip()
+        if not new_prefix:
+            raise ValueError("模型前缀不能为空")
+        if any(u["id"] != uid and u.get("prefix") == new_prefix for u in items):
+            raise ValueError(f"模型前缀 {new_prefix} 已被其他上游占用")
+        cur["prefix"] = new_prefix
+    if "max_concurrency" in patch and patch["max_concurrency"] is not None:
+        cur["max_concurrency"] = max(1, int(patch["max_concurrency"]))
+    items[idx] = _normalize_entry(cur, fallback_id=uid)
+    _model_cache.pop(uid, None)
+    _save_upstreams(items)
+    return _to_ui_item(items[idx])
+
+
+def delete_upstream(uid: str) -> None:
+    items = load_upstreams()
+    new_items = [u for u in items if u["id"] != uid]
+    if len(new_items) == len(items):
+        raise KeyError(f"未找到上游 {uid}")
+    _model_cache.pop(uid, None)
+    _stats_map.pop(uid, None)
+    _save_upstreams(new_items)
+
+
+async def refresh_upstream(uid: str) -> dict[str, Any]:
+    items = load_upstreams()
+    u = next((x for x in items if x["id"] == uid), None)
+    if u is None:
+        raise KeyError(f"未找到上游 {uid}")
+    t0 = time.monotonic()
+    models = await fetch_upstream_models(u, force=True)
+    return {
+        "ok": True,
+        "count": len(models),
+        "models": models,
+        "latency_ms": int((time.monotonic() - t0) * 1000),
+        "upstream": _to_ui_item(u),
+    }
+
+
+# ------------------------------------------------------------------ 兼容旧单上游调用
+
+
+def is_moon_model(model: str) -> bool:
+    return match_upstream(model) is not None
+
+
+def strip_prefix(model: str, upstream: dict[str, Any] | None = None) -> str:
+    u = upstream or match_upstream(model)
+    prefix = (u.get("prefix") if u else DEFAULT_PREFIX) or ""
+    if prefix and model.startswith(prefix):
+        return model[len(prefix):]
+    return model
+
+
+def list_prefixed_models() -> list[str]:
+    out: list[str] = []
+    for u in load_upstreams():
+        if u.get("enabled"):
+            out.extend(_default_models_for(u))
+    return out
+
+
+async def fetch_prefixed_models(*, force: bool = False) -> list[str]:
+    return [mid for _, mid in await fetch_all_prefixed_models(force=force)]
+
+
+def get_ui_state() -> dict[str, Any]:
+    items = list_ui_upstreams()
+    if items:
+        return items[0]
+    return _to_ui_item(_default_moon_entry())
+
+
+def save_config(patch: dict[str, Any]) -> dict[str, Any]:
+    items = load_upstreams()
+    uid = items[0]["id"] if items else "moon"
+    return update_upstream(uid, patch)
+
+
+async def forward_openai_chat(
+    body: dict[str, Any],
+    real_model: str,
+    *,
+    upstream: dict[str, Any] | None = None,
+    proxy_url: str | None = None,
+    upstream_prefix: str = "",
+) -> Response:
+    """Forward OpenAI chat/completions to the matched independent upstream under its concurrency semaphore."""
+    u = upstream or match_upstream(real_model)
+    if u is None:
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"message": f"未找到模型 {real_model} 对应的独立上游", "type": "invalid_request_error", "code": 404}},
+        )
+
+    uid = u["id"]
+    stats = _get_stats(uid)
+    upstream_model = f"{upstream_prefix}{strip_prefix(real_model, u)}"
+    payload = dict(body)
+    payload["model"] = upstream_model
+    stream = bool(payload.get("stream"))
+    if stream:
+        so = payload.get("stream_options")
+        so_dict = dict(so) if isinstance(so, dict) else {}
+        so_dict.setdefault("include_usage", True)
+        payload["stream_options"] = so_dict
+
+    url = f"{u['base_url']}/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {u['api_key']}",
+        "Content-Type": "application/json",
+    }
+    timeout = httpx.Timeout(300.0, connect=20.0)
+    sem = _get_semaphore(u)
+
+    if not stream:
+        async with sem:
+            stats["in_flight"] += 1
+            stats["total_requests"] += 1
+            t0 = time.monotonic()
+            try:
+                async with httpx.AsyncClient(
+                    proxy=proxy_url,
+                    trust_env=not bool(proxy_url),
+                    timeout=timeout,
+                    follow_redirects=True,
+                ) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
+                stats["last_latency_ms"] = int((time.monotonic() - t0) * 1000)
+                if resp.status_code < 400:
+                    stats["success_count"] += 1
+                    stats["last_error"] = ""
+                else:
+                    stats["error_count"] += 1
+                    stats["last_error"] = f"HTTP {resp.status_code}"
+                return Response(
+                    content=resp.content,
+                    status_code=resp.status_code,
+                    media_type=resp.headers.get("content-type", "application/json"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                stats["error_count"] += 1
+                stats["last_error"] = str(exc)[:200]
+                logger.warning("独立上游 [%s] 非流式失败 (%s): %s", u["name"], upstream_model, exc)
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "error": {
+                            "message": f"独立上游 [{u['name']}] 连接失败: {exc}",
+                            "type": "upstream_error",
+                            "code": 502,
+                        }
+                    },
+                )
+            finally:
+                stats["in_flight"] = max(0, stats["in_flight"] - 1)
+
+    await sem.acquire()
+    stats["in_flight"] += 1
+    stats["total_requests"] += 1
+    t0 = time.monotonic()
+    client = httpx.AsyncClient(
+        proxy=proxy_url,
+        trust_env=not bool(proxy_url),
+        timeout=timeout,
+        follow_redirects=True,
+    )
+    try:
+        req = client.build_request("POST", url, headers=headers, json=payload)
+        resp = await client.send(req, stream=True)
+    except Exception as exc:  # noqa: BLE001
+        await client.aclose()
+        stats["in_flight"] = max(0, stats["in_flight"] - 1)
+        stats["error_count"] += 1
+        stats["last_error"] = str(exc)[:200]
+        sem.release()
+        logger.warning("独立上游 [%s] 流式建连失败 (%s): %s", u["name"], upstream_model, exc)
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error": {
+                    "message": f"独立上游 [{u['name']}] 连接失败: {exc}",
+                    "type": "upstream_error",
+                    "code": 502,
+                }
+            },
+        )
+
+    if resp.status_code >= 400:
+        err_bytes = await resp.aread()
+        await resp.aclose()
+        await client.aclose()
+        stats["in_flight"] = max(0, stats["in_flight"] - 1)
+        stats["error_count"] += 1
+        stats["last_error"] = f"HTTP {resp.status_code}"
+        sem.release()
+        return Response(
+            content=err_bytes,
+            status_code=resp.status_code,
+            media_type=resp.headers.get("content-type", "application/json"),
+        )
+
+    raw_iter = resp.aiter_raw().__aiter__()
+    preflight_raw = (os.getenv("AISTUDIO_STREAM_PREFLIGHT_SEC") or "").strip()
+    try:
+        preflight_sec = max(0.0, float(preflight_raw)) if preflight_raw else 8.0
+    except ValueError:
+        preflight_sec = 8.0
+
+    first_chunk: bytes | None = None
+    pending_first: asyncio.Task[bytes] | None = None
+    if preflight_sec > 0:
+        pending_first = asyncio.create_task(raw_iter.__anext__())
+        done, _ = await asyncio.wait({pending_first}, timeout=preflight_sec)
+        if pending_first in done:
+            try:
+                candidate = pending_first.result()
+                pending_first = None
+            except StopAsyncIteration:
+                await resp.aclose()
+                await client.aclose()
+                stats["in_flight"] = max(0, stats["in_flight"] - 1)
+                stats["error_count"] += 1
+                stats["last_error"] = "HTTP 502: empty stream"
+                sem.release()
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": "上游返回了空回复", "type": "empty_response", "code": 502}},
+                )
+            except Exception as exc:  # noqa: BLE001
+                await resp.aclose()
+                await client.aclose()
+                stats["in_flight"] = max(0, stats["in_flight"] - 1)
+                stats["error_count"] += 1
+                stats["last_error"] = str(exc)[:200]
+                sem.release()
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": f"上游流式读取异常: {exc}", "type": "upstream_error", "code": 502}},
+                )
+
+            from aistudio_api.application import request_log
+
+            cand_text = candidate.decode("utf-8", errors="replace") if isinstance(candidate, (bytes, bytearray)) else str(candidate)
+            err_short, err_blob = request_log.extract_error_info(cand_text)
+            if err_short:
+                aligned = request_log.extract_error_status(err_blob or cand_text) or 502
+                await resp.aclose()
+                await client.aclose()
+                stats["in_flight"] = max(0, stats["in_flight"] - 1)
+                stats["error_count"] += 1
+                stats["last_error"] = f"HTTP {aligned}: {err_short[:150]}"
+                sem.release()
+                return JSONResponse(
+                    status_code=aligned,
+                    content={"error": {"message": err_short, "type": "upstream_error", "code": aligned}},
+                )
+            first_chunk = candidate
+
+    async def _stream_body():
+        try:
+            if first_chunk is not None:
+                yield first_chunk
+            elif pending_first is not None:
+                try:
+                    yield await pending_first
+                except StopAsyncIteration:
+                    return
+            async for chunk in raw_iter:
+                yield chunk
+            stats["success_count"] += 1
+            stats["last_error"] = ""
+            stats["last_latency_ms"] = int((time.monotonic() - t0) * 1000)
+        finally:
+            if pending_first is not None and not pending_first.done():
+                pending_first.cancel()
+                await asyncio.gather(pending_first, return_exceptions=True)
+            await resp.aclose()
+            await client.aclose()
+            stats["in_flight"] = max(0, stats["in_flight"] - 1)
+            sem.release()
+
+    return StreamingResponse(
+        _stream_body(),
+        status_code=resp.status_code,
+        media_type=resp.headers.get("content-type", "text/event-stream"),
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

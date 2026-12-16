@@ -1,0 +1,541 @@
+"""Native unified Relay Admin Console (/admin) replacing New API's bloated shell."""
+
+from __future__ import annotations
+
+ADMIN_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Egg Relay 控制台</title>
+<style>
+  :root {
+    --bg: #f5f7fa; --card: #ffffff; --border: #e5e7eb; --text: #111827;
+    --muted: #6b7280; --brand: #2563eb; --brand-bg: #eff6ff;
+    --ok: #16a34a; --err: #dc2626; --warn: #d97706;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); display: flex; min-height: 100vh; }
+  aside { width: 224px; background: var(--card); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 16px 12px; position: fixed; top: 0; bottom: 0; left: 0; }
+  .logo { display: flex; align-items: center; gap: 10px; padding: 6px 10px 18px; border-bottom: 1px solid var(--border); margin-bottom: 12px; font-weight: 700; font-size: 15px; }
+  .logo-badge { width: 30px; height: 30px; border-radius: 9px; background: var(--brand); color: #fff; display: grid; place-items: center; font-size: 13px; }
+  .nav-group { font-size: 11px; color: var(--muted); padding: 10px 10px 4px; font-weight: 600; letter-spacing: .04em; }
+  .nav-btn { width: 100%; border: 0; background: transparent; text-align: left; padding: 9px 12px; border-radius: 10px; font-size: 14px; color: #374151; cursor: pointer; display: flex; align-items: center; gap: 9px; margin-bottom: 2px; }
+  .nav-btn:hover { background: #f3f4f6; }
+  .nav-btn.active { background: var(--brand-bg); color: var(--brand); font-weight: 600; }
+  .nav-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+  main { margin-left: 224px; flex: 1; padding: 24px 28px; max-width: 1280px; }
+  h1 { margin: 0 0 6px; font-size: 22px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; margin-bottom: 16px; }
+  .stat-k { font-size: 12px; color: var(--muted); }
+  .stat-v { font-size: 24px; font-weight: 700; margin-top: 6px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  input, select { padding: 8px 11px; border: 1px solid var(--border); border-radius: 9px; font-size: 13px; background: #fff; }
+  .btn { padding: 8px 14px; border-radius: 9px; border: 1px solid var(--border); background: #fff; font-size: 13px; cursor: pointer; font-weight: 500; }
+  .btn:hover { background: #f9fafb; }
+  .btn.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
+  .btn.primary:hover { filter: brightness(.95); }
+  .btn.danger { color: var(--err); border-color: #fecaca; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+  .tag.ok { background: #dcfce7; color: #166534; }
+  .tag.err { background: #fee2e2; color: #991b1b; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .hidden { display: none !important; }
+  @media (max-width: 768px) {
+    aside { position: static; width: 100%; flex-direction: row; flex-wrap: wrap; }
+    main { margin-left: 0; padding: 16px; }
+  }
+</style>
+</head>
+<body>
+<aside>
+  <div class="logo">
+    <div class="logo-badge">ER</div>
+    <span>Egg Relay</span>
+  </div>
+  <div class="nav-group">中转管理</div>
+  <button class="nav-btn active" data-tab="overview">概览</button>
+  <button class="nav-btn" data-tab="tokens">密钥与配额</button>
+  <button class="nav-btn" data-tab="logs">调用日志</button>
+  <div class="nav-group">入口与缓存</div>
+  <button class="nav-btn" data-tab="friend">朋友地址</button>
+  <button class="nav-btn" data-tab="cache">响应缓存</button>
+  <div class="nav-foot">
+    <div>独立中转网关控制台</div>
+  </div>
+</aside>
+
+<main>
+  <!-- 概览 -->
+  <section id="tab-overview">
+    <h1>系统概览</h1>
+    <div class="sub">保活网关 + Token 统计 + 缓存状态实时监控</div>
+    <div class="grid" id="ov-stats"></div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><strong>快捷操作</strong></div>
+        <div class="row">
+          <button class="btn" id="btn-ov-refresh">刷新状态</button>
+          <button class="btn primary" id="btn-ov-logs">查看调用日志</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 密钥与配额 -->
+  <section id="tab-tokens" class="hidden">
+    <h1>密钥与配额</h1>
+    <div class="sub">集中管理对外 API 密钥与每个密钥的模型调用次数上限（带 -缓存 后缀模型不计次）</div>
+    <div class="card row">
+      <input id="tok-name" placeholder="密钥备注名（例如：朋友A）" />
+      <button class="btn primary" id="btn-tok-create">新建密钥</button>
+      <button class="btn" id="btn-tok-refresh">刷新</button>
+    </div>
+    <div class="card" style="overflow-x:auto">
+      <table>
+        <thead><tr><th>名称</th><th>密钥</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody id="tok-body"></tbody>
+      </table>
+    </div>
+    <div class="card" id="quota-editor">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px">
+        <div class="row">
+          <strong>当前密钥配额：</strong>
+          <select id="q-key"></select>
+        </div>
+        <div class="row">
+          <span style="font-size:13px;color:var(--muted)">默认每模型上限</span>
+          <input id="q-def" type="number" min="0" style="width:90px" />
+          <button class="btn primary" id="btn-q-def">保存默认</button>
+          <button class="btn danger" id="btn-q-reset-all">全部清零</button>
+        </div>
+      </div>
+      <div id="q-models-box" style="overflow-x:auto">请选择或新建一个密钥</div>
+    </div>
+    <div class="card" id="quota-defaults">
+      <div class="row" style="justify-content:space-between;margin-bottom:12px">
+        <div>
+          <strong>全局新密钥默认配额</strong>
+          <span style="font-size:12px;color:var(--muted);margin-left:8px">新建密钥未单独设置时，按这里的值限制</span>
+        </div>
+        <div class="row">
+          <span style="font-size:13px;color:var(--muted)">兜底默认上限</span>
+          <input id="qd-fb" type="number" min="0" style="width:90px" />
+          <button class="btn primary" id="btn-qd-fb">保存兜底</button>
+        </div>
+      </div>
+      <div id="qd-models-box" style="overflow-x:auto">加载中...</div>
+    </div>
+  </section>
+
+  <!-- 调用日志 -->
+  <section id="tab-logs" class="hidden">
+    <h1>调用日志</h1>
+    <div class="sub">保留最近 7 个周期（按 16:00 分界查看），含 Token 统计与失败原因</div>
+    <div class="card row">
+      <select id="log-key"><option value="">全部密钥</option></select>
+      <select id="log-model"><option value="">全部模型</option></select>
+      <select id="log-cycle">
+        <option value="0">当前周期</option>
+        <option value="-1">上一周期</option>
+        <option value="all">全部周期</option>
+      </select>
+      <label style="font-size:13px"><input type="checkbox" id="log-fail" /> 只看失败</label>
+      <button class="btn primary" id="btn-log-refresh">刷新</button>
+    </div>
+    <div class="grid" id="log-stats"></div>
+    <div class="card" style="overflow-x:auto">
+      <table>
+        <thead><tr><th>时间</th><th>密钥</th><th>模型</th><th>状态</th><th>耗时</th><th>类型</th><th>入/出/总 Token</th><th>说明</th></tr></thead>
+        <tbody id="log-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 朋友地址 -->
+  <section id="tab-friend" class="hidden">
+    <h1>朋友地址</h1>
+    <div class="sub">查看对外分发给朋友的 API 入口</div>
+    <div class="card" id="friend-box">加载中...</div>
+  </section>
+
+  <!-- 响应缓存 -->
+  <section id="tab-cache" class="hidden">
+    <h1>响应缓存</h1>
+    <div class="sub">每个密钥和模型自动保留最近一次成功回复（新请求会覆盖旧缓存）；下游选择「模型名-缓存」即可直接取回</div>
+    <div class="card row" style="justify-content:space-between">
+      <span style="font-size:13px;color:var(--muted)">缓存按 (密钥, 模型) 自动更新，无需手动开启重放</span>
+      <div class="row">
+        <button class="btn" id="btn-cache-refresh">刷新</button>
+        <button class="btn danger" id="btn-cache-clear">清空全部缓存</button>
+      </div>
+    </div>
+    <div class="card" id="cache-box">加载中...</div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function getCookie(name) {
+  const m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
+  return m ? decodeURIComponent(m[1]) : '';
+}
+
+async function api(url, opt = {}) {
+  const headers = new Headers(opt.headers || {});
+  const r = await fetch(url, {...opt, headers});
+  if (r.status === 401) {
+    if (url.startsWith('/__gateway/')) { location.href = '/login'; }
+    throw new Error('未登录或 New API 会话已过期，请重新登录');
+  }
+  if (!r.ok) {
+    let msg = 'HTTP ' + r.status;
+    try { const j = await r.json(); msg = j.message || (j.error && j.error.message) || msg; } catch {}
+    throw new Error(msg);
+  }
+  return r.json();
+}
+
+function cycleBounds(offset) {
+  const now = new Date();
+  const anchor = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 16, 0, 0, 0);
+  if (now.getTime() < anchor.getTime()) anchor.setDate(anchor.getDate() - 1);
+  anchor.setDate(anchor.getDate() + offset);
+  const start = Math.floor(anchor.getTime() / 1000);
+  return { start, end: start + 86400 };
+}
+
+function fmtTime(ts) {
+  if (!ts) return '-';
+  const d = new Date(Number(ts) * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function switchTab(tab) {
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
+  if (tab === 'overview') loadOverview();
+  if (tab === 'tokens') loadTokens();
+  if (tab === 'logs') loadLogs();
+  if (tab === 'friend') loadFriend();
+  if (tab === 'cache') loadCache();
+}
+function run(fn) {
+  return async (...args) => {
+    try { await fn(...args); }
+    catch (err) { alert(err && err.message ? err.message : String(err)); }
+  };
+}
+document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', run(() => switchTab(b.dataset.tab))));
+$('btn-ov-refresh').addEventListener('click', run(loadOverview));
+$('btn-ov-logs').addEventListener('click', () => switchTab('logs'));
+$('btn-tok-create').addEventListener('click', run(createToken));
+$('btn-tok-refresh').addEventListener('click', run(loadTokens));
+$('btn-log-refresh').addEventListener('click', run(loadLogs));
+$('btn-cache-refresh').addEventListener('click', run(loadCache));
+$('btn-cache-clear').addEventListener('click', run(clearAllCache));
+
+async function loadOverview() {
+  const [h, l] = await Promise.all([api('/__gateway/health'), api('/__gateway/logs?limit=1')]);
+  const st = h.stats || {};
+  const ls = l.stats || {};
+  const ch = h.cache || {};
+  $('ov-stats').innerHTML = [
+    ['总请求', st.requests ?? 0],
+    ['非流/SSE 保活', `${st.keepalive_nonstream ?? 0} / ${st.keepalive_stream ?? 0}`],
+    ['缓存条目 / 重放', `${ch.entries ?? 0} / ${st.cache_replay ?? 0}`],
+    ['最近总 Token', ls.total_tokens ?? 0],
+  ].map(([k, v]) => `<div class="card"><div class="stat-k">${esc(k)}</div><div class="stat-v">${esc(v)}</div></div>`).join('');
+}
+
+let _selectedQuotaKey = '';
+
+async function loadTokens() {
+  const d = await api('/api/token/?p=0&size=50');
+  const rows = (d.data && d.data.items) || d.data || [];
+  const tbody = $('tok-body');
+  tbody.innerHTML = rows.map(t => `
+    <tr>
+      <td><b>${esc(t.name)}</b></td>
+      <td class="mono">sk-${esc(t.key)}</td>
+      <td><span class="tag ${t.status === 1 ? 'ok' : 'err'}">${t.status === 1 ? '启用' : '禁用'}</span></td>
+      <td class="row">
+        <button class="btn js-copy" data-key="sk-${esc(t.key)}">复制</button>
+        <button class="btn js-quota" data-key="sk-${esc(t.key)}">配额</button>
+        <button class="btn js-search ${t.allow_web_search !== false ? 'primary' : ''}" data-id="${esc(t.id)}">${t.allow_web_search !== false ? '允许搜索' : '禁止搜索'}</button>
+        <button class="btn js-toggle" data-id="${esc(t.id)}">${t.status === 1 ? '禁用' : '启用'}</button>
+        <button class="btn danger js-del" data-id="${esc(t.id)}">删除</button>
+      </td>
+    </tr>`).join('') || '<tr><td colspan="4">暂无密钥</td></tr>';
+  tbody.querySelectorAll('.js-copy').forEach(btn => {
+    btn.addEventListener('click', () => navigator.clipboard.writeText(btn.dataset.key || ''));
+  });
+  tbody.querySelectorAll('.js-quota').forEach(btn => {
+    btn.classList.toggle('primary', (btn.dataset.key || '') === _selectedQuotaKey);
+    btn.addEventListener('click', run(() => selectQuotaKey(btn.dataset.key || '')));
+  });
+  tbody.querySelectorAll('.js-search').forEach(btn => {
+    btn.addEventListener('click', run(() => toggleTokenSearch(btn.dataset.id)));
+  });
+  tbody.querySelectorAll('.js-toggle').forEach(btn => {
+    btn.addEventListener('click', run(() => toggleToken(btn.dataset.id)));
+  });
+  tbody.querySelectorAll('.js-del').forEach(btn => {
+    btn.addEventListener('click', run(() => delToken(btn.dataset.id)));
+  });
+
+  const sel = $('q-key');
+  const activeKeys = rows.map(t => ({ name: t.name, full: 'sk-' + t.key }));
+  sel.innerHTML = activeKeys.map(k => `<option value="${esc(k.full)}">${esc(k.name)} (${esc(k.full.slice(0, 10))}...)</option>`).join('') || '<option value="">暂无密钥</option>';
+  if (!activeKeys.some(k => k.full === _selectedQuotaKey)) {
+    _selectedQuotaKey = activeKeys[0] ? activeKeys[0].full : '';
+  }
+  sel.value = _selectedQuotaKey;
+  await Promise.all([loadQuotaDetail(), loadModelDefaults()]);
+}
+
+async function loadModelDefaults() {
+  const d = await api('/__gateway/quota/model-defaults');
+  $('qd-fb').value = d.fallback_default ?? 0;
+  const rows = d.rows || [];
+  $('qd-models-box').innerHTML = `<table><thead><tr><th>模型</th><th>新密钥默认上限（留空用兜底）</th><th>当前生效</th><th>操作</th></tr></thead><tbody>` +
+    (rows.map((r, i) => `
+      <tr>
+        <td class="mono">${esc(r.model)}</td>
+        <td><input type="number" min="0" class="js-qd-val" data-idx="${i}" value="${r.custom !== null && r.custom !== undefined ? esc(r.custom) : ''}" placeholder="兜底(${esc(d.fallback_default ?? 0)})" style="width:120px" /></td>
+        <td><b>${esc(r.effective ?? 0)}</b></td>
+        <td class="row">
+          <button class="btn primary js-qd-save" data-idx="${i}">保存</button>
+          <button class="btn js-qd-clear" data-idx="${i}">用兜底</button>
+        </td>
+      </tr>`).join('') || '<tr><td colspan="4">暂无模型（拉取上游模型后显示）</td></tr>') +
+    `</tbody></table>`;
+  $('qd-models-box').querySelectorAll('.js-qd-save').forEach(btn => {
+    const r = rows[Number(btn.dataset.idx)];
+    const inp = $('qd-models-box').querySelector(`.js-qd-val[data-idx="${btn.dataset.idx}"]`);
+    btn.addEventListener('click', run(async () => {
+      const val = inp.value.trim();
+      await api('/__gateway/quota/model-defaults', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({models: {[r.model]: val === '' ? null : Number(val)}})});
+      await loadModelDefaults();
+      await loadQuotaDetail();
+    }));
+  });
+  $('qd-models-box').querySelectorAll('.js-qd-clear').forEach(btn => {
+    const r = rows[Number(btn.dataset.idx)];
+    btn.addEventListener('click', run(async () => {
+      await api('/__gateway/quota/model-defaults', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({models: {[r.model]: null}})});
+      await loadModelDefaults();
+      await loadQuotaDetail();
+    }));
+  });
+}
+
+$('btn-qd-fb').addEventListener('click', run(async () => {
+  await api('/__gateway/quota/model-defaults', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({fallback_default: Number($('qd-fb').value || 0)})});
+  await loadModelDefaults();
+  await loadQuotaDetail();
+}));
+
+async function selectQuotaKey(fullKey) {
+  _selectedQuotaKey = fullKey;
+  $('q-key').value = fullKey;
+  document.querySelectorAll('#tok-body .js-quota').forEach(btn => {
+    btn.classList.toggle('primary', (btn.dataset.key || '') === fullKey);
+  });
+  await loadQuotaDetail();
+  const ed = $('quota-editor');
+  ed.style.borderColor = 'var(--brand)';
+  setTimeout(() => { ed.style.borderColor = ''; }, 1200);
+  ed.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+}
+
+async function loadQuotaDetail() {
+  const key = _selectedQuotaKey;
+  if (!key) {
+    $('q-def').value = '';
+    $('q-models-box').innerHTML = '<span style="color:var(--muted);font-size:13px">暂无密钥，请先在上方新建</span>';
+    return;
+  }
+  const s = await api('/__gateway/quota?key=' + encodeURIComponent(key));
+  $('q-def').value = s.default ?? 0;
+  const models = s.models || [];
+  $('q-models-box').innerHTML = `<table><thead><tr><th>模型</th><th>已用</th><th>上限（留空用默认）</th><th>剩余</th><th>操作</th></tr></thead><tbody>` +
+    (models.map((m, i) => `
+      <tr>
+        <td class="mono">${esc(m.model)}</td>
+        <td>${esc(m.used ?? 0)}</td>
+        <td><input type="number" min="0" class="js-qm-val" data-idx="${i}" value="${m.custom !== null && m.custom !== undefined ? esc(m.custom) : ''}" placeholder="默认(${esc(m.limit)})" style="width:110px" /></td>
+        <td><b>${esc(m.remaining ?? 0)}</b></td>
+        <td class="row">
+          <button class="btn primary js-qm-save" data-idx="${i}">保存</button>
+          <button class="btn js-qm-reset" data-idx="${i}">清零</button>
+          <button class="btn js-qm-def" data-idx="${i}">恢复默认</button>
+        </td>
+      </tr>`).join('') || '<tr><td colspan="5">暂无已知模型（发起一次请求或拉取模型后出现）</td></tr>') +
+    `</tbody></table>`;
+  $('q-models-box').querySelectorAll('.js-qm-save').forEach(btn => {
+    const m = models[Number(btn.dataset.idx)];
+    const inp = $('q-models-box').querySelector(`.js-qm-val[data-idx="${btn.dataset.idx}"]`);
+    btn.addEventListener('click', run(async () => {
+      const val = inp.value.trim();
+      await api('/__gateway/quota/model', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, model: m.model, n: val === '' ? null : Number(val)})});
+      await loadQuotaDetail();
+    }));
+  });
+  $('q-models-box').querySelectorAll('.js-qm-reset').forEach(btn => {
+    const m = models[Number(btn.dataset.idx)];
+    btn.addEventListener('click', run(async () => {
+      await api('/__gateway/quota/reset', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, model: m.model})});
+      await loadQuotaDetail();
+    }));
+  });
+  $('q-models-box').querySelectorAll('.js-qm-def').forEach(btn => {
+    const m = models[Number(btn.dataset.idx)];
+    btn.addEventListener('click', run(async () => {
+      await api('/__gateway/quota/model', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, model: m.model, n: null})});
+      await loadQuotaDetail();
+    }));
+  });
+}
+
+$('q-key').addEventListener('change', run(() => { _selectedQuotaKey = $('q-key').value; return loadQuotaDetail(); }));
+$('btn-q-def').addEventListener('click', run(async () => {
+  if (!_selectedQuotaKey) return;
+  await api('/__gateway/quota/default', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key: _selectedQuotaKey, n: Number($('q-def').value || 0)})});
+  await loadQuotaDetail();
+}));
+$('btn-q-reset-all').addEventListener('click', run(async () => {
+  if (!_selectedQuotaKey) return;
+  await api('/__gateway/quota/reset', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key: _selectedQuotaKey})});
+  await loadQuotaDetail();
+}));
+
+async function toggleTokenSearch(id) {
+  await api('/api/token/' + encodeURIComponent(id) + '/toggle-search', {method: 'POST'});
+  loadTokens();
+}
+
+async function toggleToken(id) {
+  await api('/api/token/' + encodeURIComponent(id) + '/toggle', {method: 'POST'});
+  loadTokens();
+}
+
+async function createToken() {
+  const name = $('tok-name').value.trim() || 'friend';
+  await api('/api/token/', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name, remain_quota: 500000, unlimited_quota: true, expired_time: -1})
+  });
+  $('tok-name').value = '';
+  loadTokens();
+}
+
+async function delToken(id) {
+  await api('/api/token/' + encodeURIComponent(id), {method: 'DELETE'});
+  loadTokens();
+}
+
+async function loadLogs() {
+  const key = $('log-key').value, model = $('log-model').value, cyc = $('log-cycle').value, fail = $('log-fail').checked ? '1' : '';
+  const qs = new URLSearchParams({limit: '300'});
+  if (key) qs.set('key_id', key);
+  if (model) qs.set('model', model);
+  if (fail) qs.set('only_error', '1');
+  if (cyc !== 'all') {
+    const b = cycleBounds(Number(cyc) || 0);
+    qs.set('start_ts', String(b.start));
+    qs.set('end_ts', String(b.end));
+  }
+  const d = await api('/__gateway/logs?' + qs.toString());
+
+  if ($('log-key').options.length <= 1 && d.keys) {
+    $('log-key').innerHTML = '<option value="">全部密钥</option>' + d.keys.map(k => `<option value="${esc(k.key_id)}">${esc(k.name || k.key_id)}</option>`).join('');
+    $('log-key').value = key;
+  }
+  if ($('log-model').options.length <= 1 && d.models) {
+    $('log-model').innerHTML = '<option value="">全部模型</option>' + d.models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+    $('log-model').value = model;
+  }
+  const st = d.stats || {};
+  $('log-stats').innerHTML = [
+    ['请求数', st.total ?? 0], ['成功', st.ok ?? 0], ['失败', st.error ?? 0],
+    ['输入 Token', st.prompt_tokens ?? 0], ['输出 Token', st.completion_tokens ?? 0], ['总 Token', st.total_tokens ?? 0]
+  ].map(([k, v]) => `<div class="card"><div class="stat-k">${esc(k)}</div><div class="stat-v">${esc(v)}</div></div>`).join('');
+
+  $('log-body').innerHTML = (d.logs || []).map(e => {
+    const ok = Number(e.status) === 200;
+    const msg = e.error_message || e.error_type || (e.is_cache ? '缓存回放' : 'OK');
+    return `
+    <tr>
+      <td class="mono">${esc(fmtTime(e.ts))}</td>
+      <td>${esc(e.key_name || e.key_id)}</td>
+      <td class="mono">${esc(e.model)}</td>
+      <td><span class="tag ${ok ? 'ok' : 'err'}">${esc(e.status)}</span></td>
+      <td>${esc(Math.round(Number(e.duration_ms || 0)))}ms</td>
+      <td>${e.is_stream ? '流式' : '非流'}</td>
+      <td class="mono">${esc(e.prompt_tokens ?? '-')}/${esc(e.completion_tokens ?? '-')}/${esc(e.total_tokens ?? '-')}</td>
+      <td title="${esc(e.error_message || '')}">${esc(msg)}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="8">暂无记录</td></tr>';
+}
+
+async function loadFriend() {
+  const s = await api('/__gateway/slug');
+  let q = {};
+  try { q = await api('/__gateway/quick-url'); } catch {}
+  $('friend-box').innerHTML = `
+    <p><b>固定域名当前入口：</b><span class="mono">${esc(s.url || s.slug || '-')}</span></p>
+    <p><b>临时隧道当前地址：</b><span class="mono">${esc(q.api_url || q.url || '未运行')}</span></p>
+    <div class="row" style="margin-top:12px">
+      <button class="btn primary" id="btn-slug-rotate">随机换一个固定前缀</button>
+    </div>`;
+  $('btn-slug-rotate').addEventListener('click', rotateSlug);
+}
+
+async function rotateSlug() {
+  const adj = ['amber', 'azure', 'brave', 'clear', 'coral', 'crisp', 'frost', 'ivory', 'jade', 'lunar', 'mint', 'noble', 'olive', 'pearl', 'quiet', 'river', 'silver', 'solar', 'swift', 'velvet'];
+  const noun = ['brook', 'cedar', 'cloud', 'creek', 'field', 'flame', 'grove', 'haven', 'leaf', 'maple', 'marsh', 'meadow', 'mist', 'orbit', 'peak', 'pine', 'ridge', 'shore', 'spark', 'stone'];
+  const slug = `${adj[Math.floor(Math.random() * adj.length)]}-${noun[Math.floor(Math.random() * noun.length)]}-${Math.floor(100 + Math.random() * 900)}`;
+  await api('/__gateway/slug', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({slug})});
+  loadFriend();
+}
+
+async function loadCache() {
+  const c = await api('/__gateway/cache');
+  const entries = c.items || [];
+  const box = $('cache-box');
+  box.innerHTML = `<table><thead><tr><th>密钥</th><th>模型</th><th>字数</th><th>更新时间</th><th>操作</th></tr></thead><tbody>` +
+    (entries.map((e, i) => `<tr><td><b>${esc(e.key_name || e.key_id)}</b>${e.key_deleted ? ' <span class="tag err">已删</span>' : ''}</td><td class="mono">${esc(e.model)}</td><td>${esc(e.chars)}</td><td class="mono">${esc(fmtTime(e.saved_at))}</td><td><button class="btn danger js-cdel" data-idx="${i}">删除</button></td></tr>`).join('') || '<tr><td colspan="5">暂无缓存</td></tr>') +
+    `</tbody></table>`;
+  box.querySelectorAll('.js-cdel').forEach(btn => {
+    const e = entries[Number(btn.dataset.idx)];
+    if (!e) return;
+    btn.addEventListener('click', () => deleteOneCache(e.key_id, e.model));
+  });
+}
+
+async function deleteOneCache(key_id, model) {
+  const qs = new URLSearchParams({key_id, model});
+  await api('/__gateway/cache?' + qs.toString(), {method: 'DELETE'});
+  loadCache();
+}
+
+async function clearAllCache() {
+  await api('/__gateway/cache', {method: 'DELETE'});
+  loadCache();
+}
+
+loadOverview();
+</script>
+</body>
+</html>
+"""

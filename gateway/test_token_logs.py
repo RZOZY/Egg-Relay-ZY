@@ -1,0 +1,1249 @@
+﻿"""调用日志 Token 展示的单元测试（标准库 unittest）。
+
+刻意做到「三不」：
+    不启动 uvicorn（用 TestClient 在进程内跑）；
+    不碰真实 cache/*.json（GATEWAY_CACHE_FILE / GATEWAY_QUOTA_FILE 指向临时目录）；
+    不读 New API 的 sqlite（_token_index_cached 打桩成空表）。
+所以可以放心在网关正跑着的时候执行。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import json
+import os
+import sys
+import time
+import unittest
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+# 本沙箱不允许写「进程新建的子目录」，但允许在工作区根目录建/删文件，
+# 所以临时文件直接放在网关目录下，用一次性前缀，退出时清理。
+_RUN = uuid.uuid4().hex[:8]
+
+
+def _tmp_path(name: str) -> Path:
+    return HERE / ("_gwtmp_%s_%s" % (_RUN, name))
+
+
+def _cleanup_tmp() -> None:
+    for path in HERE.glob("_gwtmp_%s_*" % _RUN):
+        try:
+            path.unlink()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_tmp)
+os.environ["GATEWAY_CACHE_FILE"] = str(_tmp_path("responses.json"))
+os.environ["GATEWAY_QUOTA_FILE"] = str(_tmp_path("quotas.json"))
+os.environ["GATEWAY_TOKENS_FILE"] = str(_tmp_path("tokens.json"))
+os.environ["GATEWAY_SLUG_FILE"] = str(_tmp_path("slug.txt"))
+os.environ["GATEWAY_LOG_FILE"] = str(_tmp_path("logs.json"))
+os.environ["GATEWAY_NEWAPI_DB"] = str(_tmp_path("one-api.db"))
+os.environ["GATEWAY_QUOTA"] = "0"  # 测试不关心配额
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import cache_store  # noqa: E402
+import gateway  # noqa: E402
+import log_store  # noqa: E402
+
+ADMIN_HOST = "http://admin.example.com"
+KEY = "Bearer sk-unit-test-key"
+MODEL = "gemini-4-test"
+
+
+# ------------------------------------------------------------------ 假上游
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload: bytes) -> None:
+        self.status_code = status_code
+        self.content = payload
+        self.headers = {"content-type": "application/json"}
+
+
+class _FakeStream:
+    def __init__(self, chunks: list[bytes], status_code: int) -> None:
+        self.status_code = status_code
+        self._chunks = chunks
+
+    async def aread(self) -> bytes:
+        return b"".join(self._chunks)
+
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            yield chunk
+
+
+class _FakeStreamCtx:
+    def __init__(self, chunks: list[bytes], status_code: int) -> None:
+        self._stream = _FakeStream(chunks, status_code)
+
+    async def __aenter__(self) -> _FakeStream:
+        return self._stream
+
+    async def __aexit__(self, *exc) -> bool:
+        return False
+
+
+class _FakeClient:
+    """够用的 httpx.AsyncClient 替身：只实现 request / stream。"""
+
+    def __init__(
+        self,
+        payload: dict | None = None,
+        *,
+        delay: float = 0.0,
+        chunks: list[bytes] | None = None,
+        stream_status: int = 200,
+        status: int = 200,
+    ) -> None:
+        self.payload = payload or {}
+        self.delay = delay
+        self.chunks = chunks or []
+        self.stream_status = stream_status
+        self.status = status
+        self.last_body: bytes = b""
+
+    async def request(self, method, url, headers=None, content=None):
+        if content:
+            self.last_body = content
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        payload = json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
+        return _FakeResponse(self.status, payload)
+
+    def stream(self, method, url, headers=None, content=None):
+        if content:
+            self.last_body = content
+        return _FakeStreamCtx(self.chunks, self.stream_status)
+
+
+def _completion(text: str, usage: dict | None) -> dict:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "model": MODEL,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": usage or {},
+    }
+
+
+# ------------------------------------------------------------------ cache_store
+
+
+class TestNormalizeUsage(unittest.TestCase):
+    def test_openai_fields(self):
+        self.assertEqual(
+            cache_store.normalize_usage(
+                {"prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46}
+            ),
+            {"prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46},
+        )
+
+    def test_input_output_alias(self):
+        self.assertEqual(
+            cache_store.normalize_usage({"input_tokens": 5, "output_tokens": 6}),
+            {"prompt_tokens": 5, "completion_tokens": 6, "total_tokens": 11},
+        )
+
+    def test_gemini_counts_thoughts_as_output(self):
+        self.assertEqual(
+            cache_store.normalize_usage(
+                {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 5,
+                    "thoughtsTokenCount": 3,
+                    "totalTokenCount": 25,
+                }
+            ),
+            {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 25},
+        )
+
+    def test_total_derived_when_missing(self):
+        self.assertEqual(
+            cache_store.normalize_usage({"prompt_tokens": 3, "completion_tokens": 4}),
+            {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+        )
+
+    def test_no_valid_number_returns_none(self):
+        for raw in (None, {}, "x", {"prompt_tokens": "12"}, {"prompt_tokens": True}, []):
+            self.assertIsNone(cache_store.normalize_usage(raw), raw)
+
+
+class TestExtractReply(unittest.TestCase):
+    def test_nonstream_json(self):
+        raw = json.dumps(_completion("你好", {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}))
+        text, finish, usage = cache_store.extract_reply(raw)
+        self.assertEqual(text, "你好")
+        self.assertEqual(finish, "stop")
+        self.assertEqual(usage, {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3})
+
+    def test_tool_calls_without_content_still_yields_usage(self):
+        raw = json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{"id": "call_1", "type": "function"}],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13},
+            }
+        )
+        text, finish, usage = cache_store.extract_reply(raw)
+        self.assertEqual(text, "")
+        self.assertEqual(finish, "tool_calls")
+        self.assertEqual(usage, {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13})
+
+    def test_stream_tail_usage_chunk_with_empty_choices(self):
+        frames = [
+            'data: {"choices":[{"index":0,"delta":{"content":"你"}}]}',
+            'data: {"choices":[{"index":0,"delta":{"content":"好"}}]}',
+            'data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}',
+            "data: [DONE]",
+        ]
+        text, finish, usage = cache_store.extract_reply("\n\n".join(frames))
+        self.assertEqual(text, "你好")
+        self.assertIsNone(finish)
+        self.assertEqual(usage, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18})
+
+    def test_extract_text_stays_compatible(self):
+        raw = json.dumps(_completion("兼容", {"prompt_tokens": 1, "completion_tokens": 1}))
+        self.assertEqual(cache_store.extract_text(raw), ("兼容", "stop"))
+
+
+# ------------------------------------------------------------------ log_store
+
+
+# ------------------------------------------------------------------ 留存与持久化
+
+
+def _log_item(ts: float, model: str, status: int = 200, tokens: int = 0) -> dict:
+    return {
+        "ts": ts, "key_id": "kid-1", "key_name": "A", "model": model,
+        "status": status, "duration_ms": 1.0, "is_cache": False, "is_stream": False,
+        "error_type": "", "error_message": "", "quota_used": None, "quota_limit": None,
+        "prompt_tokens": tokens, "completion_tokens": 0, "total_tokens": tokens,
+    }
+
+
+class TestLogRetention(unittest.TestCase):
+    def setUp(self):
+        log_store.reset_for_test()
+
+    def tearDown(self):
+        log_store.reset_for_test()
+
+    def test_retention_cutoff_uses_16_boundary(self):
+        before = datetime(2026, 5, 10, 10, 0, 0).timestamp()
+        after = datetime(2026, 5, 10, 20, 0, 0).timestamp()
+        self.assertAlmostEqual(
+            log_store.retention_cutoff_ts(before),
+            datetime(2026, 5, 3, 16, 0, 0).timestamp(),
+        )
+        self.assertAlmostEqual(
+            log_store.retention_cutoff_ts(after),
+            datetime(2026, 5, 4, 16, 0, 0).timestamp(),
+        )
+
+    def test_keeps_seven_cycles_and_drops_older(self):
+        cutoff = log_store.retention_cutoff_ts()
+        # deque 新→旧：cutoff+1 在保留期内，cutoff-1 属于第 8 个更早周期
+        log_store._LOGS.appendleft(_log_item(cutoff - 1, "drop"))
+        log_store._LOGS.appendleft(_log_item(cutoff + 1, "keep"))
+        self.assertEqual([r["model"] for r in log_store.query()], ["keep"])
+        self.assertEqual(log_store.stats()["total"], 1)
+
+    def test_record_prunes_expired_on_write(self):
+        cutoff = log_store.retention_cutoff_ts()
+        log_store.record(key_id="kid-1", key_name="A", model="stale",
+                         status=200, duration_ms=1.0)
+        log_store._LOGS[0]["ts"] = cutoff - 10
+        log_store.record(key_id="kid-1", key_name="A", model="fresh",
+                         status=200, duration_ms=1.0)
+        self.assertEqual([r["model"] for r in log_store.query()], ["fresh"])
+
+    def test_save_and_load_roundtrip(self):
+        log_store.record(
+            key_id="kid-a", key_name="A", model="m1", status=200, duration_ms=1.0,
+            usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        )
+        log_store.save(force=True)
+        self.assertTrue(log_store.LOG_FILE.is_file())
+        data = json.loads(log_store.LOG_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(len(data["logs"]), 1)
+        self.assertEqual(data["logs"][0]["key_id"], "kid-a")
+
+        log_store.reset_for_test()
+        self.assertEqual(log_store.query(), [])
+        self.assertEqual(log_store.load(), 1)
+        row = log_store.query()[0]
+        self.assertEqual(row["model"], "m1")
+        self.assertEqual(row["total_tokens"], 3)
+
+    def test_load_drops_expired_entries(self):
+        cutoff = log_store.retention_cutoff_ts()
+        log_store.LOG_FILE.write_text(
+            json.dumps({"logs": [
+                {"ts": cutoff + 5, "key_id": "k", "model": "keep"},
+                {"ts": cutoff - 5, "key_id": "k", "model": "drop"},
+            ]}),
+            encoding="utf-8",
+        )
+        log_store.reset_for_test()
+        self.assertEqual(log_store.load(), 1)
+        self.assertEqual(log_store.query()[0]["model"], "keep")
+
+
+class TestLogStore(unittest.TestCase):
+    def setUp(self):
+        log_store.clear()
+
+    def _record(self, usage=None, **kw):
+        params = dict(
+            key_id="kid-1",
+            key_name="朋友A",
+            model=MODEL,
+            status=200,
+            duration_ms=12.3,
+            usage=usage,
+        )
+        params.update(kw)
+        log_store.record(**params)
+
+    def test_usage_fields_are_normalized_ints(self):
+        self._record({"prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46})
+        row = log_store.query()[0]
+        self.assertEqual(row["prompt_tokens"], 12)
+        self.assertEqual(row["completion_tokens"], 34)
+        self.assertEqual(row["total_tokens"], 46)
+
+    def test_missing_usage_keeps_none(self):
+        self._record(None)
+        row = log_store.query()[0]
+        self.assertIsNone(row["prompt_tokens"])
+        self.assertIsNone(row["completion_tokens"])
+        self.assertIsNone(row["total_tokens"])
+
+    def test_stats_sums_and_ignores_none(self):
+        self._record({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+        self._record({"prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27})
+        self._record(None)
+        stats = log_store.stats()
+        self.assertEqual(stats["total"], 3)
+        self.assertEqual(stats["prompt_tokens"], 30)
+        self.assertEqual(stats["completion_tokens"], 12)
+        self.assertEqual(stats["total_tokens"], 42)
+
+    def test_stats_filtered_by_key(self):
+        self._record({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+        self._record({"prompt_tokens": 99, "completion_tokens": 1, "total_tokens": 100}, key_id="kid-2")
+        stats = log_store.stats("kid-2")
+        self.assertEqual(stats["total"], 1)
+        self.assertEqual(stats["total_tokens"], 100)
+
+    def _stamp(self, ts: float) -> None:
+        """把刚写入的那条日志的时间改掉，构造确定的周期边界。"""
+        log_store._LOGS[0]["ts"] = ts
+
+    def test_range_filter_applies_to_query_stats_and_models(self):
+        now = time.time()
+        old, mid, new = now - 300, now - 200, now - 100
+        self._record({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, model="m-old")
+        self._stamp(old)
+        self._record({"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4}, model="m-mid")
+        self._stamp(mid)
+        self._record({"prompt_tokens": 3, "completion_tokens": 3, "total_tokens": 6}, model="m-new")
+        self._stamp(new)
+
+        # 左闭右开：mid 在区间内，new 不在
+        rows = log_store.query(start_ts=mid, end_ts=new)
+        self.assertEqual([r["model"] for r in rows], ["m-mid"])
+        self.assertEqual(len(log_store.query()), 3, "不传区间应保持原有行为")
+
+        stats = log_store.stats(start_ts=mid, end_ts=new)
+        self.assertEqual(stats["total"], 1)
+        self.assertEqual(stats["total_tokens"], 4)
+        self.assertEqual(log_store.models_of(start_ts=old, end_ts=mid), ["m-old"])
+        self.assertEqual(log_store.models_of(), ["m-mid", "m-new", "m-old"])
+
+
+# ------------------------------------------------------------------ gateway 工具
+
+
+class TestEnsureStreamUsage(unittest.TestCase):
+    def test_injects_when_absent(self):
+        body = json.dumps({"model": MODEL, "stream": True}).encode("utf-8")
+        obj = json.loads(gateway._ensure_stream_usage(body))
+        self.assertEqual(obj["stream_options"], {"include_usage": True})
+        self.assertTrue(obj["stream"])
+
+    def test_keeps_other_stream_options(self):
+        body = json.dumps(
+            {"model": MODEL, "stream": True, "stream_options": {"foo": 1}}
+        ).encode("utf-8")
+        obj = json.loads(gateway._ensure_stream_usage(body))
+        self.assertEqual(obj["stream_options"], {"foo": 1, "include_usage": True})
+
+    def test_respects_explicit_false(self):
+        raw = json.dumps(
+            {"model": MODEL, "stream": True, "stream_options": {"include_usage": False}}
+        ).encode("utf-8")
+        self.assertEqual(gateway._ensure_stream_usage(raw), raw)
+
+    def test_non_json_body_untouched(self):
+        self.assertEqual(gateway._ensure_stream_usage(b"not-json"), b"not-json")
+
+
+class TestOptTs(unittest.TestCase):
+    def test_invalid_becomes_none(self):
+        self.assertIsNone(gateway._opt_ts(None))
+        self.assertIsNone(gateway._opt_ts("  "))
+        self.assertIsNone(gateway._opt_ts("abc"))
+
+    def test_float_passthrough(self):
+        self.assertEqual(gateway._opt_ts("12.5"), 12.5)
+        self.assertEqual(gateway._opt_ts(" 1700000000 "), 1700000000.0)
+
+
+# ------------------------------------------------------------------ 错误解析
+
+
+class TestExtractError(unittest.TestCase):
+    def test_json_error(self):
+        raw = json.dumps(
+            {"error": {"message": "boom", "type": "overloaded_error", "code": 503}}
+        )
+        self.assertEqual(cache_store.extract_error(raw), (503, "overloaded_error", "boom"))
+
+    def test_sse_error_frame(self):
+        raw = (
+            'data: {"choices":[{"index":0,"delta":{"content":"x"}}]}\n\n'
+            'data: {"error":{"message":"quota exceeded","code":429}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        self.assertEqual(cache_store.extract_error(raw), (429, "upstream_error", "quota exceeded"))
+
+    def test_defaults_to_502_and_upstream_error(self):
+        self.assertEqual(
+            cache_store.extract_error('{"error":{"message":"x"}}'),
+            (502, "upstream_error", "x"),
+        )
+        # code 不是有效错误码时也落 502
+        self.assertEqual(
+            cache_store.extract_error('{"error":{"message":"y","code":200}}')[0], 502
+        )
+
+    def test_no_error_returns_none(self):
+        self.assertIsNone(cache_store.extract_error(""))
+        self.assertIsNone(cache_store.extract_error('{"choices":[]}'))
+        self.assertIsNone(cache_store.extract_error('data: {"choices":[]}\n\n'))
+
+    def test_has_tool_calls(self):
+        sse = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1"}]}}]}\n\n'
+        self.assertTrue(cache_store.has_tool_calls(sse))
+        self.assertTrue(
+            cache_store.has_tool_calls(
+                '{"choices":[{"message":{"content":null,"function_call":{"name":"f"}}}]}'
+            )
+        )
+        self.assertFalse(
+            cache_store.has_tool_calls('data: {"choices":[{"delta":{"content":"x"}}]}\n\n')
+        )
+        self.assertFalse(cache_store.has_tool_calls(""))
+
+
+class TestParseUpstreamError(unittest.TestCase):
+    def test_real_http_status_wins(self):
+        raw = b'{"error":{"message":"rate limit","code":503}}'
+        code, err_type, msg = gateway._parse_upstream_error(raw, 429)
+        self.assertEqual(code, 429)
+        self.assertEqual(err_type, "rate_limit_error")
+        self.assertIn("触发上游限流", msg)
+        self.assertIn("原始信息：rate limit", msg)
+
+    def test_body_code_used_when_status_is_200(self):
+        raw = b'{"error":{"message":"quota exhausted","code":503}}'
+        self.assertEqual(gateway._parse_upstream_error(raw, 200)[0], 503)
+
+    def test_keeps_upstream_type_outside_429_401_403(self):
+        raw = b'{"error":{"message":"overloaded","type":"overloaded_error"}}'
+        code, err_type, _ = gateway._parse_upstream_error(raw, 500)
+        self.assertEqual((code, err_type), (500, "overloaded_error"))
+
+    def test_plain_text_body_falls_back(self):
+        code, err_type, msg = gateway._parse_upstream_error(b"bad gateway", 502)
+        self.assertEqual((code, err_type), (502, "upstream_error"))
+        self.assertIn("bad gateway", msg)
+
+    def test_localize_is_idempotent(self):
+        raw = b'{"error":{"message":"rate limit exceeded"}}'
+        once = gateway._localize_error(raw, 429)
+        twice = gateway._localize_error(once, 429)
+        self.assertEqual(
+            json.loads(once)["error"]["message"],
+            json.loads(twice)["error"]["message"],
+        )
+
+    def test_error_fields_keep_reason_when_body_already_localized(self):
+        raw = b'{"error":{"message":"rate limit exceeded"}}'
+        localized = gateway._localize_error(raw, 429)
+        _, msg = gateway._error_fields(429, localized)
+        self.assertIn("触发上游限流", msg)
+        self.assertIn("rate limit exceeded", msg)
+
+
+# ------------------------------------------------------------------ 接口与入账
+
+
+class TestGatewayApi(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(gateway.app, base_url=ADMIN_HOST)
+        cls.client.__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.__exit__(None, None, None)
+
+    def setUp(self):
+        log_store.clear()
+        gateway._MODEL_CIRCUIT.clear()
+        self._orig_client = gateway._client
+        self._orig_grace = gateway.GRACE
+        self._orig_index = gateway._token_index_cached
+        self._orig_consume = gateway.quota_store.consume
+        gateway._token_index_cached = lambda: {}  # 不读 New API 的 sqlite
+        gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="test-friend")
+        self.consumed: list[str] = []
+        gateway.quota_store.consume = lambda key, model: self.consumed.append(model)
+        gateway._ADMIN_SESSIONS["ut-session"] = time.time() + 3600
+        # 直接塞一个会话 cookie，绕过密码登录
+        self.client.cookies.set("gw_admin", "ut-session", domain="admin.example.com")
+
+    def tearDown(self):
+        gateway._client = self._orig_client
+        gateway.GRACE = self._orig_grace
+        gateway._token_index_cached = self._orig_index
+        gateway.quota_store.consume = self._orig_consume
+        gateway._ADMIN_SESSIONS.pop("ut-session", None)
+
+    def _post_chat(self, stream: bool, **extra):
+        payload = {"model": MODEL, "stream": stream, "messages": [{"role": "user", "content": "hi"}]}
+        payload.update(extra)
+        return self.client.post(
+            "/v1/chat/completions", json=payload, headers={"Authorization": KEY}
+        )
+
+    def test_logs_page_has_token_columns(self):
+        r = self.client.get("/logs")
+        self.assertEqual(r.status_code, 200)
+        html = r.text
+        for needle in ("<th>输入</th>", "<th>输出</th>", "<th>总Token</th>", 'colspan="10"'):
+            self.assertIn(needle, html)
+        for needle in ("输入 Token", "输出 Token", "总 Token", "prompt_tokens", "toLocaleString"):
+            self.assertIn(needle, html)
+
+    def test_logs_api_exposes_token_fields(self):
+        log_store.record(
+            key_id="kid-1", key_name="朋友A", model=MODEL, status=200, duration_ms=5.0,
+            usage={"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+        )
+        body = self.client.get("/__gateway/logs?limit=10").json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["stats"]["total_tokens"], 7)
+        row = body["logs"][0]
+        self.assertEqual(row["prompt_tokens"], 3)
+        self.assertEqual(row["completion_tokens"], 4)
+        self.assertEqual(row["total_tokens"], 7)
+
+    def test_logs_api_respects_period_params(self):
+        now = time.time()
+        mid = now - 200
+        for ts, model, tokens in ((now - 300, "m-old", 10), (mid, "m-mid", 20)):
+            log_store.record(
+                key_id="kid-1", key_name="朋友A", model=model, status=200, duration_ms=1.0,
+                usage={"prompt_tokens": tokens, "completion_tokens": 1, "total_tokens": tokens + 1},
+            )
+            log_store._LOGS[0]["ts"] = ts
+
+        body = self.client.get(
+            f"/__gateway/logs?start_ts={mid - 50}&end_ts={mid + 50}"
+        ).json()
+        self.assertEqual([r["model"] for r in body["logs"]], ["m-mid"])
+        self.assertEqual(body["stats"]["total"], 1)
+        self.assertEqual(body["stats"]["prompt_tokens"], 20)
+        self.assertEqual(body["models"], ["m-mid"])
+
+        # 非法值按未传处理，退化为「不限时间」
+        loose = self.client.get("/__gateway/logs?start_ts=abc&end_ts=").json()
+        self.assertEqual(len(loose["logs"]), 2)
+
+    def test_logs_api_stats_follow_all_filters(self):
+        now = time.time()
+        rows = [
+            ("kid-1", "m1", 200, 10),
+            ("kid-1", "m2", 500, 20),
+            ("kid-2", "m1", 200, 30),
+        ]
+        for i, (kid, model, status, tokens) in enumerate(rows):
+            log_store.record(
+                key_id=kid, key_name="A", model=model, status=status,
+                duration_ms=1.0,
+                usage={"prompt_tokens": tokens, "completion_tokens": 0,
+                       "total_tokens": tokens},
+            )
+            log_store._LOGS[0]["ts"] = now - 100 + i
+
+        body = self.client.get("/__gateway/logs?model=m1").json()
+        self.assertEqual(body["stats"]["total"], 2)
+        self.assertEqual(body["stats"]["ok"], 2)
+        self.assertEqual(body["stats"]["total_tokens"], 40)
+        self.assertEqual(len(body["logs"]), 2)
+
+        body = self.client.get("/__gateway/logs?only_error=1").json()
+        self.assertEqual(body["stats"]["total"], 1)
+        self.assertEqual(body["stats"]["error"], 1)
+        self.assertEqual(body["stats"]["total_tokens"], 20)
+
+        body = self.client.get("/__gateway/logs?model=m1&key_id=kid-2").json()
+        self.assertEqual(body["stats"]["total"], 1)
+        self.assertEqual(body["stats"]["total_tokens"], 30)
+
+    def test_deleted_key_name_is_restored_in_logs(self):
+        import hashlib
+        import sqlite3
+
+        db = _tmp_path("one-api-deleted.db")
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("create table tokens (name text, key text, deleted_at text)")
+            conn.execute(
+                "insert into tokens (name, key, deleted_at) values (?,?,?)",
+                ("deleted-friend", "deletedkey123", "2026-01-01 00:00:00"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        kid = hashlib.sha256(b"sk-deletedkey123").hexdigest()[:16]
+        old = os.environ.get("GATEWAY_NEWAPI_DB")
+        os.environ["GATEWAY_NEWAPI_DB"] = str(db)
+        try:
+            log_store.record(key_id=kid, key_name="sk-****d123", model=MODEL,
+                             status=200, duration_ms=1.0)
+            body = self.client.get("/__gateway/logs?limit=10").json()
+            self.assertEqual(body["logs"][0]["key_name"], "deleted-friend")
+
+            # 配额页仍然不显示已删除密钥
+            keys = self.client.get("/__gateway/quota/keys").json()["keys"]
+            self.assertNotIn(kid, [k["key_id"] for k in keys])
+        finally:
+            if old is None:
+                os.environ.pop("GATEWAY_NEWAPI_DB", None)
+            else:
+                os.environ["GATEWAY_NEWAPI_DB"] = old
+
+    def test_logs_page_has_cycle_controls(self):
+        html = self.client.get("/logs").text
+        for needle in ("当前周期", "上一周期", "下一周期", "全部记录", "cycleLabel", "16:00"):
+            self.assertIn(needle, html)
+        self.assertIn("持久保留最近 7 个 16:00 周期", html)
+        self.assertNotIn("网关重启后清空", html)
+        self.assertIn("start_ts=", html)
+        self.assertIn("end_ts=", html)
+
+    def test_nonstream_request_records_usage(self):
+        gateway._client = _FakeClient(
+            _completion("快速回复", {"prompt_tokens": 21, "completion_tokens": 8, "total_tokens": 29})
+        )
+        r = self._post_chat(stream=False)
+        self.assertEqual(r.status_code, 200)
+        rows = log_store.query()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["status"], 200)
+        self.assertFalse(row["is_stream"])
+        self.assertEqual(row["total_tokens"], 29)
+        self.assertEqual(row["completion_tokens"], 8)
+
+    def test_slow_nonstream_request_is_logged(self):
+        gateway.GRACE = 0.005
+        gateway._client = _FakeClient(
+            _completion("慢回复", {"prompt_tokens": 40, "completion_tokens": 2, "total_tokens": 42}),
+            delay=0.08,
+        )
+        r = self._post_chat(stream=False)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.text.lstrip().startswith("{"))
+        rows = log_store.query()
+        self.assertEqual(len(rows), 1, "换行保活路径必须补上日志")
+        row = rows[0]
+        self.assertEqual(row["status"], 200)
+        self.assertFalse(row["is_stream"])
+        self.assertEqual(row["prompt_tokens"], 40)
+        self.assertEqual(row["total_tokens"], 42)
+
+    def test_stream_request_records_tail_usage(self):
+        chunks = [
+            b'data: {"choices":[{"index":0,"delta":{"content":"\\u4f60"}}]}\n\n',
+            b'data: {"choices":[{"index":0,"delta":{"content":"\\u597d"}}]}\n\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        fake = _FakeClient(chunks=chunks)
+        gateway._client = fake
+        r = self._post_chat(stream=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("data:", r.text)
+        self.assertEqual(r.text.count("data: [DONE]"), 1, "押后发送的 [DONE] 不能丢也不能重复")
+        # 透传给上游的请求体应已补上 include_usage
+        sent = json.loads(fake.last_body)
+        self.assertEqual(sent["stream_options"], {"include_usage": True})
+        rows = log_store.query()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertTrue(row["is_stream"])
+        self.assertEqual(row["status"], 200)
+        self.assertEqual(row["prompt_tokens"], 11)
+        self.assertEqual(row["completion_tokens"], 7)
+        self.assertEqual(row["total_tokens"], 18)
+
+    def test_stream_upstream_error_is_logged_not_raised(self):
+        gateway._client = _FakeClient(chunks=[b'{"error":{"message":"boom"}}'], stream_status=500)
+        r = self._post_chat(stream=True)
+        self.assertEqual(r.status_code, 200)  # SSE 已开流，错误以 data 帧下发
+        rows = log_store.query()
+        self.assertEqual(len(rows), 1, "上游报错也必须留一条日志")
+        self.assertEqual(rows[0]["status"], 500)  # 真实上游状态码，不再硬编码 502
+        self.assertEqual(rows[0]["error_type"], "api_error")
+        self.assertIn("boom", rows[0]["error_message"])
+        self.assertEqual(self.consumed, [])
+
+    def test_stream_http_503_keeps_real_code_and_type(self):
+        gateway._client = _FakeClient(
+            chunks=[b'{"error":{"message":"upstream overloaded","type":"overloaded_error","code":503}}'],
+            stream_status=503,
+        )
+        r = self._post_chat(stream=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('"code": 503', r.text)
+        self.assertIn("overloaded_error", r.text)
+        self.assertIn("上游服务过载", r.text)  # 中文化说明已同步给下游
+        self.assertIn("data: [DONE]", r.text)
+        row = log_store.query()[0]
+        self.assertEqual(row["status"], 503)
+        self.assertEqual(row["error_type"], "overloaded_error")
+        self.assertIn("上游服务过载", row["error_message"])
+        self.assertEqual(self.consumed, [])
+
+    def test_stream_http_429_keeps_real_code(self):
+        gateway._client = _FakeClient(
+            chunks=[b'{"error":{"message":"rate limit exceeded"}}'],
+            stream_status=429,
+        )
+        r = self._post_chat(stream=True)
+        self.assertIn('"code": 429', r.text)
+        row = log_store.query()[0]
+        self.assertEqual(row["status"], 429)
+        self.assertEqual(row["error_type"], "rate_limit_error")
+        self.assertEqual(self.consumed, [])
+
+    def test_stream_inline_error_logs_real_code_without_quota(self):
+        chunks = [
+            b'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n',
+            b'data: {"error":{"message":"quota exhausted","code":503,"type":"upstream_error"}}\n\n',
+            b'data: [DONE]\n\n',
+        ]
+        gateway._client = _FakeClient(chunks=chunks)
+        r = self._post_chat(stream=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('"code":503', r.text)  # 原报错帧照常透传（上游紧凑格式）
+        row = log_store.query()[0]
+        self.assertEqual(row["status"], 503)
+        self.assertEqual(row["error_type"], "upstream_error")
+        self.assertIn("quota exhausted", row["error_message"])
+        self.assertEqual(self.consumed, [], "上游报错不能扣朋友配额")
+
+    def test_stream_empty_response_marks_502_and_notifies(self):
+        chunks = [
+            b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":5}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        gateway._client = _FakeClient(chunks=chunks)
+        r = self._post_chat(stream=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("empty_response", r.text)
+        self.assertIn('"code": 502', r.text)
+        self.assertIn("空回复", r.text)
+        # 错误帧必须排在上游 [DONE] 之前，否则客户端会直接忽略
+        self.assertLess(r.text.index("empty_response"), r.text.index("data: [DONE]"))
+        row = log_store.query()[0]
+        self.assertEqual(row["status"], 502)
+        self.assertEqual(row["error_type"], "empty_response")
+        self.assertIn("空回复", row["error_message"])
+        self.assertEqual(self.consumed, [])
+
+    def test_stream_tool_calls_only_counts_as_success(self):
+        chunks = [
+            b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1"}]}}]}\n\n',
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        gateway._client = _FakeClient(chunks=chunks)
+        r = self._post_chat(stream=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("empty_response", r.text)
+        row = log_store.query()[0]
+        self.assertEqual(row["status"], 200)
+        self.assertEqual(self.consumed, [MODEL], "纯工具调用是正常成功，要计次")
+
+    def test_nonstream_error_logs_real_status_and_reason(self):
+        gateway._client = _FakeClient({"error": {"message": "invalid model"}}, status=400)
+        r = self._post_chat(stream=False)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("（原始信息：invalid model）", r.text)
+        row = log_store.query()[0]
+        self.assertEqual(row["status"], 400)
+        self.assertIn("（原始信息：invalid model）", row["error_message"])
+        self.assertEqual(self.consumed, [])
+
+    def test_slow_nonstream_error_is_localized(self):
+        gateway.GRACE = 0.005
+        gateway._client = _FakeClient(
+            {"error": {"message": "rate limit exceeded"}}, delay=0.06, status=429
+        )
+        r = self._post_chat(stream=False)
+        self.assertIn("触发上游限流", r.text)
+        self.assertIn('"code": 429', r.text)
+        row = log_store.query()[0]
+        self.assertEqual(row["status"], 429)
+        self.assertEqual(row["error_type"], "rate_limit_error")
+        self.assertIn("rate limit exceeded", row["error_message"])
+        self.assertEqual(self.consumed, [])
+
+    def test_cache_replay_logs_no_new_tokens(self):
+        cache_store.save(
+            "sk-unit-test-key", MODEL, "缓存正文",
+            finish_reason="stop",
+            usage={"prompt_tokens": 50, "completion_tokens": 60, "total_tokens": 110},
+        )
+        gateway._client = _FakeClient(_completion("不该被调用", None))
+        r = self._post_chat(stream=False, model=MODEL + "-缓存")
+        self.assertEqual(r.status_code, 200)
+        rows = log_store.query()
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["is_cache"])
+        self.assertIsNone(rows[0]["prompt_tokens"])
+        self.assertIsNone(rows[0]["total_tokens"])
+
+
+# ------------------------------------------------------------------ 临时域名（方案 B）
+
+
+class TestQuickTunnel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.admin = TestClient(gateway.app, base_url=ADMIN_HOST)
+        cls.admin.__enter__()
+        cls.quick = TestClient(gateway.app, base_url="http://new-abc.trycloudflare.com")
+        cls.quick.__enter__()
+        cls.old = TestClient(gateway.app, base_url="http://old-xyz.trycloudflare.com")
+        cls.old.__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        for client in (cls.admin, cls.quick, cls.old):
+            client.__exit__(None, None, None)
+
+    def setUp(self):
+        self._orig_url_file = gateway.QUICK_URL_FILE
+        self._orig_client = gateway._client
+        self._orig_index = gateway._token_index_cached
+        gateway._token_index_cached = lambda: {}
+        gateway.QUICK_URL_FILE = _tmp_path("current-url.txt")
+        gateway.QUICK_URL_FILE.write_text(
+            "https://new-abc.trycloudflare.com/\n", encoding="utf-8"
+        )
+        gateway._client = _FakeClient({"data": [{"id": "m-test"}]})
+        gateway._ADMIN_SESSIONS["ut-session"] = time.time() + 3600
+        self.admin.cookies.set("gw_admin", "ut-session", domain="admin.example.com")
+
+    def tearDown(self):
+        gateway.QUICK_URL_FILE = self._orig_url_file
+        gateway._client = self._orig_client
+        gateway._token_index_cached = self._orig_index
+        gateway._ADMIN_SESSIONS.pop("ut-session", None)
+
+    def test_read_quick_url_normalizes_and_limits(self):
+        self.assertEqual(gateway._read_quick_url(), "https://new-abc.trycloudflare.com")
+        self.assertEqual(gateway._quick_host(), "new-abc.trycloudflare.com")
+        # 不是 *.trycloudflare.com 一律当没配置
+        gateway.QUICK_URL_FILE.write_text("https://evil.example.com/", encoding="utf-8")
+        self.assertEqual(gateway._read_quick_url(), "")
+        self.assertEqual(gateway._quick_host(), "")
+
+    def test_quick_host_allows_v1_models(self):
+        gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="quick-friend")
+        r = self.quick.get("/v1/models", headers={"Authorization": KEY})
+        self.assertEqual(r.status_code, 200)
+
+    def test_quick_host_rejects_non_v1_and_admin_paths(self):
+        for path in ("/", "/console", "/console/log", "/login", "/logs",
+                     "/quota", "/slug", "/__gateway/logs"):
+            r = self.quick.get(path)
+            self.assertEqual(r.status_code, 404, path)
+
+    def test_obsolete_quick_host_is_rejected(self):
+        r = self.old.get("/v1/models")
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("已失效", r.text)
+        r2 = self.old.post("/v1/chat/completions", json={"model": "m"})
+        self.assertEqual(r2.status_code, 404)
+
+    def test_quick_url_api_requires_login(self):
+        self.admin.cookies.clear()
+        r = self.admin.get("/__gateway/quick-url")
+        self.assertEqual(r.status_code, 401)
+
+    def test_quick_url_api_returns_api_url(self):
+        body = self.admin.get("/__gateway/quick-url").json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["url"], "https://new-abc.trycloudflare.com")
+        self.assertEqual(body["api_url"], "https://new-abc.trycloudflare.com/v1")
+
+    def test_slug_page_points_to_quick_url(self):
+        html = self.admin.get("/slug").text
+        self.assertIn("/__gateway/quick-url", html)
+        self.assertIn("/__gateway/quick-url/rotate", html)
+        self.assertIn("换一个临时域名", html)
+        self.assertIn("当前给朋友用的地址（临时域名·不含原域名）", html)
+        self.assertIn("https://admin.example.com", html)
+        # 朋友地址不再由固定域名拼出来
+        self.assertNotIn("'.' + domain", html)
+        self.assertNotIn("'https://' + s", html)
+
+
+# ------------------------------------------------------------------ /admin 原生控制台
+
+
+class TestNativeAdminUi(unittest.TestCase):
+    """验证原生 /admin 控制台路由与鉴权，以及网关不再重复注入 reply_tool。"""
+
+    def test_no_inject_js_or_reply_tool_in_gateway(self):
+        self.assertFalse(hasattr(gateway, "INJECT_JS"))
+        self.assertFalse(hasattr(gateway, "reply_tool"))
+
+    def test_admin_requires_login_and_serves_html(self):
+        client = TestClient(gateway.app)
+        unauth = client.get(f"{ADMIN_HOST}/admin", follow_redirects=False)
+        self.assertEqual(unauth.status_code, 302)
+        gateway._ADMIN_SESSIONS["adm-native"] = time.time() + 3600
+        try:
+            domain = "admin.example.com" if "example.com" in ADMIN_HOST else "admin.example.com"
+            client.cookies.set("gw_admin", "adm-native", domain=domain)
+            ok = client.get(f"{ADMIN_HOST}/admin")
+            self.assertEqual(ok.status_code, 200)
+            self.assertIn("Egg Relay", ok.text)
+        finally:
+            gateway._ADMIN_SESSIONS.pop("adm-native", None)
+
+class TestDeletedKeysFiltered(unittest.TestCase):
+    """已被删除（软删除或硬删除）的密钥不应出现在 /__gateway/quota/keys。"""
+
+    def test_filters_soft_and_hard_deleted_keys_when_db_present(self):
+        import sqlite3
+
+        db_path = Path(f"_gwtmp_{uuid.uuid4().hex[:8]}_oneapi.db")
+        orig_db = os.environ.get("GATEWAY_NEWAPI_DB")
+        try:
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "create table tokens (id integer primary key, name text, key text, deleted_at text)"
+            )
+            conn.execute(
+                "insert into tokens (name, key, deleted_at) values (?, ?, null)",
+                ("alive-key", "alive123456"),
+            )
+            conn.execute(
+                "insert into tokens (name, key, deleted_at) values (?, ?, ?)",
+                ("soft-deleted", "softdead999", "2026-12-12 10:00:00"),
+            )
+            conn.commit()
+            conn.close()
+
+            gateway.quota_store.consume("sk-alive123456", "gemini-4-argon")
+            gateway.quota_store.consume("sk-softdead999", "gemini-4-argon")
+            gateway.quota_store.consume("sk-harddead000", "gemini-4-argon")
+
+            os.environ["GATEWAY_NEWAPI_DB"] = str(db_path)
+            client = TestClient(gateway.app)
+            token = "unit-test-token-" + uuid.uuid4().hex[:6]
+            gateway._ADMIN_SESSIONS[token] = time.time() + 600
+            client.cookies.set(gateway._ADMIN_COOKIE, token)
+
+            r = client.get(
+                "/__gateway/quota/keys",
+                headers={"host": "admin.example.com"},
+            )
+            self.assertEqual(r.status_code, 200)
+            names = [item["name"] for item in r.json()["keys"]]
+            self.assertEqual(names, ["alive-key"])
+        finally:
+            if orig_db is None:
+                os.environ.pop("GATEWAY_NEWAPI_DB", None)
+            else:
+                os.environ["GATEWAY_NEWAPI_DB"] = orig_db
+            if db_path.exists():
+                db_path.unlink()
+
+    def test_localhost_is_admin_only_when_not_public(self):
+        client = TestClient(gateway.app)
+        self.assertEqual(
+            client.get("/login", headers={"host": "127.0.0.1:3001"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.get(
+                "/login",
+                headers={"host": "127.0.0.1:3001", "cf-connecting-ip": "1.2.3.4"},
+            ).status_code,
+            404,
+        )
+
+    def test_ensure_admin_unlimited_quota_tops_up_only_admins(self):
+        import sqlite3
+
+        db_path = Path(f"_gwtmp_{uuid.uuid4().hex[:8]}_users.db")
+        try:
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "create table users (id integer primary key, username text, role integer, quota integer)"
+            )
+            conn.execute("insert into users values (1, 'root', 100, 1000)")
+            conn.execute("insert into users values (2, 'normal', 1, 1000)")
+            conn.commit()
+            conn.close()
+
+            changed = gateway._ensure_admin_unlimited_quota(str(db_path))
+            self.assertEqual(changed, 1)
+
+            conn = sqlite3.connect(str(db_path))
+            rows = dict(conn.execute("select username, quota from users").fetchall())
+            conn.close()
+            self.assertEqual(rows["root"], gateway._ADMIN_QUOTA_TARGET)
+            self.assertEqual(rows["normal"], 1000)
+        finally:
+            if db_path.exists():
+                db_path.unlink()
+
+    def test_signed_cookie_survives_session_clear_and_parses_uid(self):
+        resp = gateway.JSONResponse({"success": True})
+        gateway._issue_admin_cookie(resp, uid=7)
+        cookie_hdr = "; ".join(c.split(";", 1)[0] for c in resp.headers.getlist("set-cookie"))
+        # 模拟重启清空内存会话表
+        gateway._ADMIN_SESSIONS.clear()
+
+        class _Req:
+            headers = {"cookie": cookie_hdr}
+
+        ok, uid = gateway._parse_admin_cookie(_Req())
+        self.assertTrue(ok)
+        self.assertEqual(uid, 7)
+
+    def test_cache_list_single_char_name_and_delete_by_key_id(self):
+        import sqlite3
+
+        db_path = Path(f"_gwtmp_{uuid.uuid4().hex[:8]}_cache.db")
+        orig_db = os.environ.get("GATEWAY_NEWAPI_DB")
+        gateway.cache_store.clear()
+        try:
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "create table tokens (id integer primary key, name text, key text, deleted_at text)"
+            )
+            conn.execute(
+                "insert into tokens (name, key, deleted_at) values (?, ?, null)",
+                ("A", "singlechar123"),
+            )
+            conn.commit()
+            conn.close()
+
+            os.environ["GATEWAY_NEWAPI_DB"] = str(db_path)
+            gateway.cache_store.save("sk-singlechar123", "gemini-3.8-flash", "cached-body")
+
+            client = TestClient(gateway.app)
+            token = "unit-cache-" + uuid.uuid4().hex[:6]
+            gateway._ADMIN_SESSIONS[token] = time.time() + 600
+            client.cookies.set(gateway._ADMIN_COOKIE, token)
+
+            r_list = client.get("/__gateway/cache", headers={"host": "admin.example.com"})
+            self.assertEqual(r_list.status_code, 200)
+            items = r_list.json()["items"]
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["key_name"], "A")
+            self.assertFalse(items[0]["key_deleted"])
+
+            kid = items[0]["key_id"]
+            r_del = client.delete(
+                f"/__gateway/cache?key_id={kid}&model=gemini-3.8-flash",
+                headers={"host": "admin.example.com"},
+            )
+            self.assertEqual(r_del.status_code, 200)
+            self.assertEqual(r_del.json()["removed"], 1)
+            self.assertEqual(gateway.cache_store.stats()["entries"], 0)
+        finally:
+            gateway.cache_store.clear()
+            if orig_db is None:
+                os.environ.pop("GATEWAY_NEWAPI_DB", None)
+            else:
+                os.environ["GATEWAY_NEWAPI_DB"] = orig_db
+            if db_path.exists():
+                db_path.unlink()
+
+    def test_admin_api_contracts_match_ui(self):
+        client = TestClient(gateway.app)
+        token = "unit-contract-" + uuid.uuid4().hex[:6]
+        gateway._ADMIN_SESSIONS[token] = time.time() + 600
+        client.cookies.set(gateway._ADMIN_COOKIE, token)
+        h = client.get("/__gateway/health", headers={"host": "admin.example.com"}).json()
+        self.assertIn("requests", h["stats"])
+        l = client.get("/__gateway/logs?limit=5", headers={"host": "admin.example.com"}).json()
+        self.assertIn("keys", l)
+        self.assertIn("error", l["stats"])
+
+    def test_standalone_token_crud_and_login(self):
+        gateway.token_store.clear()
+        client = TestClient(gateway.app)
+        # 错误密码 401
+        bad = client.post(
+            "/__gateway/login",
+            headers={"host": "admin.example.com"},
+            json={"password": "wrong-password"},
+        )
+        self.assertEqual(bad.status_code, 401)
+        # 正确密码 200 并写 cookie
+        ok = client.post(
+            "/__gateway/login",
+            headers={"host": "admin.example.com"},
+            json={"password": gateway._admin_password()},
+        )
+        self.assertEqual(ok.status_code, 200)
+        self.assertTrue(ok.json()["success"])
+
+        # 新建/列出/禁用/启用/删除密钥
+        c_resp = client.post(
+            "/api/token/",
+            headers={"host": "admin.example.com"},
+            json={"name": "朋友甲"},
+        )
+        self.assertEqual(c_resp.status_code, 200)
+        tok = c_resp.json()["data"]
+        full_key = "sk-" + tok["key"]
+        self.assertIsNotNone(gateway.token_store.verify(full_key))
+
+        # 禁用后校验失败
+        t_resp = client.post(
+            f"/api/token/{tok['id']}/toggle",
+            headers={"host": "admin.example.com"},
+        )
+        self.assertEqual(t_resp.status_code, 200)
+        self.assertEqual(t_resp.json()["data"]["status"], 2)
+        self.assertIsNone(gateway.token_store.verify(full_key))
+
+        # 删除
+        d_resp = client.delete(
+            f"/api/token/{tok['id']}",
+            headers={"host": "admin.example.com"},
+        )
+        self.assertEqual(d_resp.status_code, 200)
+        self.assertEqual(len(gateway.token_store.list_all()), 0)
+
+    def test_model_consecutive_errors_trigger_cooldown(self):
+        gateway._MODEL_CIRCUIT.clear()
+        gateway.token_store.clear()
+        gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="cd-friend")
+        orig_client = gateway._client
+        orig_consume = gateway.quota_store.consume
+        gateway.quota_store.consume = lambda k, m: None
+        try:
+            gateway._client = _FakeClient(
+                {"error": {"message": "upstream overloaded"}},
+                status=503,
+            )
+            client = TestClient(gateway.app, base_url=ADMIN_HOST)
+            for _ in range(gateway._MODEL_ERR_THRESHOLD):
+                r = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": KEY},
+                    json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(r.status_code, 503)
+
+            blocked = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": KEY},
+                json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertEqual(blocked.status_code, 429)
+            self.assertIn("Retry-After", blocked.headers)
+            self.assertIn("秒后重试", blocked.json()["error"]["message"])
+
+            # 下游可通过 /my 和 /__gateway/my-quota 查询自己密钥的额度与冷却状态
+            my_page = client.get("/my")
+            self.assertEqual(my_page.status_code, 200)
+            self.assertIn("我的 API 额度查询", my_page.text)
+            my_bad = client.post("/__gateway/my-quota", json={"key": "sk-invalid"})
+            self.assertEqual(my_bad.status_code, 401)
+            my_ok = client.post("/__gateway/my-quota", json={"key": KEY.removeprefix("Bearer ")})
+            self.assertEqual(my_ok.status_code, 200)
+            my_json = my_ok.json()
+            self.assertTrue(my_json["success"])
+            self.assertEqual(my_json["name"], "cd-friend")
+
+            # 客户端直接选择虚拟模型「查询额度」发消息也能返回自己的额度
+            gateway._client = _FakeClient({"data": [{"id": "gemini-3.8-flash"}]})
+            m_list = client.get("/v1/models", headers={"Authorization": KEY}).json()["data"]
+            self.assertIn("查询额度", [m["id"] for m in m_list])
+            q_ns = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": KEY},
+                json={"model": "查询额度", "messages": [{"role": "user", "content": "1"}]},
+            )
+            self.assertEqual(q_ns.status_code, 200)
+            self.assertIn("cd-friend", q_ns.json()["choices"][0]["message"]["content"])
+            q_st = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": KEY},
+                json={"model": "查询额度", "stream": True, "messages": [{"role": "user", "content": "1"}]},
+            )
+            self.assertEqual(q_st.status_code, 200)
+            self.assertIn("cd-friend", q_st.text)
+        finally:
+            gateway._MODEL_CIRCUIT.clear()
+            gateway._client = orig_client
+            gateway.quota_store.consume = orig_consume
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

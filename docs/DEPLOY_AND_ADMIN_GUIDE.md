@@ -1,0 +1,151 @@
+# Sumo Relay 搭建与管理运维手册（给搭建人）
+
+本手册面向自建与维护整套中转系统的管理员，涵盖 **本地反代（`aistudio-api`）+ 云端中转网关（`gateway`）+ 内网穿透（Tailscale）+ 公网入口（Cloudflare Tunnel）** 的完整搭建与日常管理流程。
+
+---
+
+## 一、整体架构
+
+```text
+下游客户端 (SillyTavern / Cherry Studio / ChatBox 等)
+    │
+    ▼  HTTPS (朋友专用域名 / 临时隧道 /v1/*)
+Cloudflare Tunnel (cloudflared)
+    │
+    ▼  HTTP :3001
+Sumo Relay 独立网关 (gateway/gateway.py)
+  ├─ 密钥鉴权与管理 (token_store.py -> cache/tokens.json)
+  ├─ 模型次数配额 (quota_store.py -> cache/quotas.json)
+  ├─ 响应缓存与 -缓存 重放 (cache_store.py -> cache/responses.json)
+  ├─ 调用日志与周期统计 (log_store.py -> cache/logs.json)
+  ├─ 流式 / 非流式防断连保活 + 短时连续报错自动冷却熔断
+  └─ 独立管理控制台 (/login -> /admin)
+    │
+    ▼  Tailscale 私网 (例如 http://100.x.x.x:8080)
+本地反代 aistudio-api (:8080)
+  ├─ Google AI Studio 账号池轮换 + WAA 签名 + 每日额度/429 冷却
+  ├─ 模型白名单、思考深度、联网搜索（全局 & 单密钥）
+  ├─ 流式扛截断- / 抗截断- 长正文防截断
+  ├─ 独立 OpenAI 兼容上游 (/upstreams，独立并发控制)
+  └─ 直连专属 <模型>-缓存 与「模型额度总量」监控 (/quotas)
+```
+
+---
+
+## 二、环境准备与部署
+
+### 1. 获取源码
+```bash
+git clone https://github.com/sumoyunran/egg-relay.git
+cd egg-relay
+```
+
+### 2. 部署本地反代 `aistudio-api`（运行在有代理、可访问 Google 的本机）
+1. 进入 `aistudio-api/`，创建虚拟环境并安装依赖：
+   ```bash
+   cd aistudio-api
+   python -m venv .venv
+   # Windows: .venv\Scripts\activate
+   # Linux/macOS: source .venv/bin/activate
+   pip install -e .
+   ```
+2. 配置环境变量（复制 `.env.example` 为 `.env`）：
+   - `AISTUDIO_PORT=8080`
+   - `AISTUDIO_WEB_PASSWORD=<你的后台管理密码>`
+   - `AISTUDIO_PROXY=<你的本地 HTTP/SOCKS5 代理，如 http://127.0.0.1:7890>`
+3. 启动服务：
+   ```bash
+   python main.py server --port 8080
+   ```
+4. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
+   - **账号管理**：导入 Google AI Studio Cookie（或使用仓库内 `extension/edge-cookie-sync` 浏览器扩展自动同步），启用账号。
+   - **系统与模型配置**：
+     - 在 **API 密钥管理** 中新建至少 1 个上游密钥（供云端网关调用），可按密钥单独开关 **允许搜索 / 禁止搜索**。
+     - 按需调整 **模型白名单**（默认已包含 `gemini-3.1-flash-lite`、`gemini-3.8-flash`、`gemini-4-argon`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`）、**思考深度**、**联网搜索总开关**。
+   - **模型额度总量**：左侧可查看所有已启用账号汇总后的每个模型每日总量与剩余次数/Token（北京时间 16:00 重置）。
+   - **独立上游**（可选）：可接入其他 OpenAI 兼容中转站，按前缀路由并严格限制并发数。
+
+### 3. 打通内网穿透（Tailscale）
+1. 在运行 `aistudio-api` 的本机与云端中转机分别安装并登录同一 Tailscale 账号。
+2. 确保本机 `aistudio-api` 监听或被转发到 Tailscale IP 的 `8080` 端口（如 `http://100.x.x.x:8080/health` 可从云端访问返回 `{"status":"ok"}`）。
+
+### 4. 部署云端中转网关 `gateway`
+支持 **Docker Compose** 或 **直接 Python 运行**：
+
+#### 方式 A：直接运行（InstaBox / Linux VPS 推荐）
+```bash
+cd gateway
+python3 -m venv venv
+./venv/bin/pip install -r ../requirements.txt
+
+GATEWAY_UPSTREAM=http://100.x.x.x:8080 \
+GATEWAY_UPSTREAM_API_KEY=<你在本地反代创建的API密钥> \
+GATEWAY_ADMIN_PASSWORD=<中转站后台密码> \
+GATEWAY_DOMAIN_SUFFIX=.你的域名.com \
+python3 gateway.py
+```
+
+#### 方式 B：Docker Compose
+在项目根目录配置 `.env` 后执行：
+```bash
+docker compose up -d --build
+```
+常用环境变量说明：
+| 变量名 | 说明 | 默认值 |
+|---|---|---|
+| `GATEWAY_UPSTREAM` | 上游 `aistudio-api` 地址 | `http://127.0.0.1:8080` |
+| `GATEWAY_UPSTREAM_API_KEY` | 请求上游时自动替换的 API Key | 空 |
+| `GATEWAY_ADMIN_PASSWORD` | `/admin` 管理后台登录密码 | `<GATEWAY_ADMIN_PASSWORD>`（也可写进 `gateway/cache/.admin_password`） |
+| `GATEWAY_DOMAIN_SUFFIX` | 朋友子域名后缀（如 `.example.com`） | `.example.com` |
+| `GATEWAY_HOST` / `GATEWAY_PORT` | 监听地址与端口 | `127.0.0.1` / `3001` |
+| `GATEWAY_MODEL_ERR_THRESHOLD` | 连续报错触发冷却的次数阈值 | `3` |
+| `GATEWAY_MODEL_ERR_WINDOW` | 连续报错统计窗口（秒） | `120` |
+| `GATEWAY_MODEL_COOLDOWN_SEC` | 触发熔断后的冷却禁用时长（秒） | `300` |
+
+### 5. InstaBox 云端部署与自动保活（免买 VPS 方案）
+
+如果云端使用 **InstaBox**（免费容器实例），需要注意 InstaBox 有两条默认限制：
+1. **30 分钟无请求自动休眠**；
+2. **单次连续运行时长上限（通常 120 分钟）**。
+
+仓库内已自带完整的保活与自动续期脚本，**无需一直挂着浏览器网页**，按下面配置即可全自动运行：
+
+1. **InstaBox 持久化目录（`/data/relay/`）**：
+   - 将 `gateway/`（`gateway.py`、`admin_ui.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`cloudflared` 与 Tailscale 状态目录都放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
+   - 在 `/data/relay/start.sh` 中按顺序拉起：`tailscaled` → `gateway.py` → `cloudflared tunnel ... run`。
+2. **本地保活守护配置（`.env`）**：
+   在仓库根目录 `.env` 中填入：
+   ```env
+   INSTABOX_API_KEY=<你的 InstaBox API Key (ibk_...)>
+   INSTABOX_MACHINE_ID=<你的实例 ID (m_...)>
+   RELAY_PING_URL=https://admin.你的域名.com/login
+   RELAY_PROXY_URL=http://127.0.0.1:7897   # 可选，访问公网/InstaBox API 用本地代理
+   ```
+3. **Windows 一键后台启动**（[scripts/windows/start-relay.ps1](../scripts/windows/start-relay.ps1)）：
+   - 运行后会无窗口后台拉起：
+     1. **Tailscale**；
+     2. **`keeper/ts_forward.py`**：把 Tailscale IP 的 `8080` 端口转发到本机 `127.0.0.1:8080`（让云端能连上本机 `aistudio-api`）；
+     3. **`keeper/instabox_keepalive.py`**：
+        - 每 **10 分钟**（`KEEPALIVE_PING_INTERVAL=600`）检测云端 `gateway` 与 `cloudflared` 存活并 Ping 公网入口，防止 30 分钟空闲休眠；
+        - 动态读取 `runStartedAt + maxRunMinutes`，在到达运行时长上限前 **6 分钟**（`KEEPALIVE_RENEW_BEFORE=360`）主动执行 `pause -> resume -> /data/relay/start.sh`，自动重置计时器，实现 24 小时不间断运行。
+
+### 6. 配置 Cloudflare Tunnel（公网 HTTPS 入口）
+1. 将固定隧道流量指向 `http://127.0.0.1:3001`。
+2. 建议绑定两个域名规则：
+   - `admin.你的域名.com` → 管理后台入口（支持 `/login`、`/admin`）。
+   - `*.你的域名.com` → 朋友 API 入口（仅放行当前生效前缀的 `/v1/*` 请求，无法访问管理后台）。
+
+---
+
+## 三、日常管理指南（`/admin` 控制台）
+
+登录 `https://admin.你的域名.com/login` 进入后台：
+
+1. **概览**：查看总请求数、保活次数、缓存条目与重放次数、最近总 Token。
+2. **密钥与配额**：
+   - **新建 / 复制 / 禁用 / 删除** 分发给朋友的 `sk-...` 密钥。
+   - **允许搜索 / 禁止搜索**：按每个密钥独立控制是否允许触发 Google 联网搜索（默认开启）。
+   - **配额**：点击任意密钥行的「配额」按钮，可单独设置该密钥的「默认每模型上限」及每个模型的调用次数上限、清零已用次数；下方「全局新密钥默认配额」可设置新建密钥的兜底上限与各模型默认上限。
+3. **调用日志**：按密钥、模型、周期（北京时间 16:00 分界，保留最近 7 天）和失败状态筛选查看 Token 消耗与错误详情。
+4. **朋友地址**：查看当前固定域名入口与临时隧道地址，可一键切换随机前缀（旧前缀立即失效）。
+5. **响应缓存**：查看每个 `(密钥, 模型)` 自动保存的最新一次成功回复，支持单条删除或清空全部缓存。

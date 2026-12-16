@@ -1,0 +1,23 @@
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    container_name: sumo-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - ./gateway/cache:/app/gateway/cache
+      - ./cloudflared:/app/cloudflared
+    environment:
+      - TZ=Asia/Shanghai
+      - GATEWAY_HOST=0.0.0.0
+      - GATEWAY_UPSTREAM=${GATEWAY_UPSTREAM:-http://host.docker.internal:8080}
+      - GATEWAY_UPSTREAM_API_KEY=${GATEWAY_UPSTREAM_API_KEY:-}
+      - GATEWAY_ADMIN_PASSWORD=${GATEWAY_ADMIN_PASSWORD:?please set GATEWAY_ADMIN_PASSWORD in .env}
+      - GATEWAY_QUICK_URL_FILE=/app/cloudflared/current-url.txt
+      - GATEWAY_QUICK_LOG_FILE=/app/cloudflared/quick-gw.log
+      - GATEWAY_DOMAIN_SUFFIX=${GATEWAY_DOMAIN_SUFFIX:-.example.com}
+      - GATEWAY_GRACE=${GATEWAY_GRACE:-10}
+      - GATEWAY_INTERVAL=${GATEWAY_INTERVAL:-10}

@@ -1,0 +1,3321 @@
+"""保活网关 + 按 (API Key, 模型) 缓存 —— 解决 Cloudflare 100 秒超时与缓存串号。
+
+位置：
+    朋友 → CF → cloudflared → 本网关 :3001 → New API :3002 → aistudio-api :8080
+
+一、保活（解决 CF 免费版 100 秒无数据 524）
+    抗截断模式下上游生成期间一个字节都不发，实测首字 90~135 秒。
+    非流式 chat/completions：先直等 GRACE 秒，超时立即回响应头，
+        之后每 INTERVAL 秒发一个 "\\n"，上游完成后把完整 JSON 一次补上。
+    流式 chat/completions：透传 SSE，等待期间每 INTERVAL 秒插 ": ping"。
+    其他路径：纯透传。
+
+二、缓存（按 key + 模型隔离）
+    aistudio-api 只认一个内部 key，所有朋友到它那层都是同一身份，
+    它的 response_cache 键只有 model、全局共享 —— 会串号。
+    只有网关能同时看到下游真实 token 和 model，所以缓存做在这里：
+        每个 (key, model) 保留最新一次成功响应的完整正文，新覆盖旧。
+        默认只存不重放；重放必须显式 arm，一次性、带 TTL。
+
+环境变量：
+    GATEWAY_UPSTREAM   上游，默认 http://127.0.0.1:3002
+    GATEWAY_GRACE      非流式先直等秒数，默认 10
+    GATEWAY_INTERVAL   心跳间隔秒数，默认 10（必须 < CF 的 100）
+    GATEWAY_CACHE      缓存开关，默认开（见 cache_store.py）
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
+
+import admin_ui
+import cache_store
+import log_store
+import quota_store
+import token_store
+SEGMENTED_PREFIX = "流式扛截断-"
+
+UPSTREAM = os.getenv("GATEWAY_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
+UPSTREAM_API_KEY = os.getenv("GATEWAY_UPSTREAM_API_KEY", "").strip()
+GRACE = float(os.getenv("GATEWAY_GRACE", "10"))
+INTERVAL = float(os.getenv("GATEWAY_INTERVAL", "10"))
+
+
+def _upstream_headers(headers: dict[str, str]) -> dict[str, str]:
+    out = dict(headers)
+    out["X-Relay-Source"] = "sumo-gateway"
+    if UPSTREAM_API_KEY:
+        out["Authorization"] = f"Bearer {UPSTREAM_API_KEY}"
+    return out
+
+# 强制改写思考强度：off=删除该参数（让上游用默认），low/minimal/medium/high=强制该值
+FORCE_THINKING = os.getenv("GATEWAY_FORCE_THINKING", "").strip().lower()
+
+
+def _rewrite_thinking(body: bytes) -> bytes:
+    """按 GATEWAY_FORCE_THINKING 改写请求体里的 reasoning_effort。
+
+    上游 aistudio-api 的「思考强度」只是默认值，客户端一旦自己传了
+    reasoning_effort 就会覆盖它。要让上游配置真正生效，必须在这里动手。
+    """
+    if not FORCE_THINKING:
+        return body
+    try:
+        obj = json.loads(body)
+    except Exception:
+        return body
+    if not isinstance(obj, dict):
+        return body
+
+    keys = ("reasoning_effort", "reasoningEffort", "reasoning")
+    changed = False
+    for k in keys:
+        if k not in obj:
+            continue
+        if FORCE_THINKING == "off":
+            obj.pop(k, None)
+        else:
+            obj[k] = FORCE_THINKING
+        changed = True
+
+    if not changed:
+        return body
+    try:
+        return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    except Exception:
+        return body
+
+
+def _ensure_stream_usage(body: bytes) -> bytes:
+    """流式请求补上 stream_options.include_usage=true。
+
+    OpenAI 协议下流式响应只有显式要求才回 usage，而客户端（酒馆）基本不传，
+    于是网关卡在「拿不到 token 数」这一步。用户显式写 include_usage=false
+    时尊重原意，不覆盖。
+    """
+    try:
+        obj = json.loads(body)
+    except Exception:
+        return body
+    if not isinstance(obj, dict):
+        return body
+    opts = obj.get("stream_options")
+    if isinstance(opts, dict) and opts.get("include_usage") is False:
+        return body
+    merged = dict(opts) if isinstance(opts, dict) else {}
+    merged["include_usage"] = True
+    obj["stream_options"] = merged
+    try:
+        return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    except Exception:
+        return body
+
+# 当天放行的朋友子域名 slug（改这个文件即生效，不用重启隧道）
+SLUG_FILE = Path(
+    os.getenv("GATEWAY_SLUG_FILE", str(Path(__file__).resolve().parent / "current-slug.txt"))
+)
+DOMAIN_SUFFIX = os.getenv("GATEWAY_DOMAIN_SUFFIX", ".example.com").lower()
+# 管理后台子域名，不受 slug 限制
+ADMIN_SLUG = os.getenv("GATEWAY_ADMIN_SLUG", "admin").lower()
+
+# 方案 B：朋友入口走 Cloudflare 临时域名（quick tunnel），管理后台仍用固定域名
+QUICK_URL_FILE = Path(
+    os.getenv("GATEWAY_QUICK_URL_FILE", "./cloudflared/current-url.txt")
+)
+QUICK_LOG_FILE = Path(
+    os.getenv("GATEWAY_QUICK_LOG_FILE", "./cloudflared/quick-gw.log")
+)
+CLOUDFLARED_EXE = Path(
+    os.getenv("GATEWAY_CLOUDFLARED_EXE", "cloudflared")
+)
+QUICK_TUNNEL_TARGET = "http://127.0.0.1:3001"
+_QUICK_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+
+_HOP = {
+    "host", "content-length", "connection", "keep-alive", "transfer-encoding",
+    "upgrade", "proxy-authenticate", "proxy-authorization", "te", "trailers",
+    # httpx 已经把响应体解压了，再声称是 gzip 会让浏览器解压失败
+    "content-encoding",
+}
+
+app = FastAPI(title="relay-keepalive-gateway")
+_client: httpx.AsyncClient | None = None
+
+_stats = {
+    "requests": 0,
+    "keepalive_nonstream": 0,
+    "keepalive_stream": 0,
+    "ping_sent": 0,
+    "passthrough": 0,
+    "cache_replay": 0,
+    "cache_saved": 0,
+}
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    global _client
+    _client = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=15.0, read=None, write=120.0, pool=15.0),
+        limits=httpx.Limits(max_connections=300, max_keepalive_connections=80),
+        follow_redirects=False,
+    )
+    loaded = cache_store.load()
+    print("[gateway] cache loaded: %d entries" % loaded, flush=True)
+    lloaded = log_store.load()
+    print("[gateway] logs loaded: %d entries" % lloaded, flush=True)
+    qloaded = quota_store.load()
+    print("[gateway] quota loaded: %d keys" % qloaded, flush=True)
+    tloaded = token_store.load()
+    print("[gateway] tokens loaded: %d keys" % tloaded, flush=True)
+    topped = _ensure_admin_unlimited_quota()
+    if topped:
+        print("[gateway] admin quota topped up: %d user(s)" % topped, flush=True)
+
+
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    # 停机前强制落盘，别把最近 1 秒的日志丢了
+    log_store.save(force=True)
+    if _client is not None:
+        await _client.aclose()
+
+
+# ------------------------------------------------------------------ 工具
+
+
+def _fwd_headers(request: Request) -> dict[str, str]:
+    return {k: v for k, v in request.headers.items() if k.lower() not in _HOP}
+
+
+def _back_headers(resp: httpx.Response) -> dict[str, str]:
+    return {k: v for k, v in resp.headers.items() if k.lower() not in _HOP}
+
+
+def _target(path: str, request: Request) -> str:
+    url = f"{UPSTREAM}/{path}"
+    if request.url.query:
+        url += "?" + request.url.query
+    return url
+
+
+def _api_key(request: Request) -> str:
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def _model_of(body: bytes) -> str:
+    if not body:
+        return ""
+    try:
+        obj = json.loads(body)
+        if isinstance(obj, dict):
+            return str(obj.get("model") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _is_public(request: Request) -> bool:
+    """经过 Cloudflare 的请求一定带 CF-Connecting-IP / CF-Ray。"""
+    h = request.headers
+    return bool(h.get("cf-connecting-ip") or h.get("cf-ray"))
+
+
+def _host_of(request: Request) -> str:
+    raw = request.headers.get("host") or ""
+    return raw.split(":")[0].strip().lower()
+
+
+def _slug_of(host: str) -> str:
+    """从 <slug>.example.com 里取出 slug；不是本域名返回空串。"""
+    if host.endswith(DOMAIN_SUFFIX):
+        return host[: -len(DOMAIN_SUFFIX)]
+    return ""
+
+
+def _allowed_slug() -> str:
+    """读取当天放行的 slug；文件不存在或为空表示不限制。"""
+    try:
+        return SLUG_FILE.read_text(encoding="utf-8").strip().lower()
+    except Exception:
+        return ""
+
+
+def _read_quick_url() -> str:
+    """读取当前临时隧道地址；不是 https://*.trycloudflare.com 一律当没有。"""
+    try:
+        raw = QUICK_URL_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+    url = raw.rstrip("/")
+    if not url.startswith("https://"):
+        return ""
+    if not _QUICK_URL_RE.fullmatch(url):
+        return ""
+    return url
+
+
+def _quick_host() -> str:
+    """当前临时隧道的 hostname（小写）；文件里没有有效地址时返回空串。"""
+    url = _read_quick_url()
+    return url[len("https://"):].lower() if url else ""
+
+
+def _quick_guard(host: str, method: str, normalized: str) -> JSONResponse | None:
+    """临时域名隔离：只认当前那一个，且只放行 /v1/*。
+
+    旧的 quick tunnel 地址在换新后立即 404，避免朋友继续用废链接，
+    也避免有人拿它访问管理后台路径。
+    """
+    if not host.endswith(".trycloudflare.com"):
+        return None
+    current = _quick_host()
+    if current and host != current:
+        return _slug_reject("该临时地址已失效，请向管理员获取最新地址。")
+    if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
+        return _slug_reject("该地址只提供 /v1 API 服务。")
+    return None
+
+
+_CN_ERROR_HINTS = [
+    ("high demand", "上游模型繁忙，请稍后重试"),
+    ("rate limit", "触发上游限流，请稍后重试"),
+    ("too many requests", "请求过于频繁，请稍后重试"),
+    ("quota", "上游额度不足，请联系管理员"),
+    ("overload", "上游服务过载，请稍后重试"),
+    ("unavailable", "上游服务暂时不可用，请稍后重试"),
+    ("deadline", "上游响应超时，请重试"),
+    ("timed out", "上游响应超时，请重试"),
+    ("timeout", "上游响应超时，请重试"),
+    ("unauthorized", "上游认证失败，请联系管理员"),
+    ("prohibited_content", "触发上游内容拦截，请调整预设或措辞"),
+    ("model turn", "预设末尾不能是 model 轮次，请检查预填充设置"),
+    ("only works in thinking mode", "该模型必须开启思考模式，请调高思考强度"),
+    ("location is not supported", "当前出口地区不受支持，请联系管理员"),
+    ("region not supported", "当前出口地区不受支持，请联系管理员"),
+    ("invalid argument", "请求包含无效参数，请检查预设或附加参数"),
+    ("permission", "上游权限不足，请联系管理员"),
+    ("invalid api key", "上游密钥无效，请联系管理员"),
+    ("invalid token", "密钥无效或已被停用，请联系管理员"),
+    ("not found", "上游模型不存在"),
+    ("internal", "上游内部错误，请稍后重试"),
+]
+
+
+def _localize_error(raw: bytes, status: int) -> bytes | None:
+    """把上游英文错误转成中文，同时把 type/code 对齐 aistudio-api。"""
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    err = obj.get("error")
+    if not isinstance(err, dict):
+        return None
+
+    raw_msg = str(err.get("message") or "")
+    if "（原始信息：" in raw_msg:
+        # 已中文化过：原样保留，避免二次翻译把真实原因抹成通用文案
+        err["message"] = raw_msg
+    else:
+        low = raw_msg.lower()
+        cn = None
+        for kw, text in _CN_ERROR_HINTS:
+            if kw in low:
+                cn = text
+                break
+        if cn is None:
+            cn = "上游返回错误，请稍后重试" if status >= 500 else "请求失败"
+        tail = f"（原始信息：{raw_msg[:220]}）" if raw_msg else ""
+        err["message"] = f"{cn}{tail}"
+
+    existing = str(err.get("type") or "").strip()
+    if status == 429:
+        err["type"] = "rate_limit_error"
+    elif status == 401:
+        err["type"] = "authentication_error"
+    elif status == 403:
+        err["type"] = "permission_error"
+    elif existing:
+        # 429/401/403 之外：上游自己给了有效 type 就保留，别硬改成 api_error
+        err["type"] = existing
+    elif status >= 500:
+        err["type"] = "api_error"
+    else:
+        err["type"] = "invalid_request_error"
+    err["code"] = status
+
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _parse_upstream_error(raw: bytes, fallback_status: int) -> tuple[int, str, str]:
+    """把上游错误体对齐成 (code, type, message)。
+
+    真实 HTTP 状态码优先（503/429/400/500 原样还原），其次才用错误体里的 code；
+    都没有才退到 502。消息优先用 _localize_error 的中文化结果。
+    """
+    parsed = cache_store.extract_error(raw)
+    if fallback_status >= 400:
+        code = fallback_status
+    elif parsed:
+        code = parsed[0]
+    else:
+        code = 502
+
+    err_type = parsed[1] if parsed else "upstream_error"
+    message = parsed[2] if parsed else ""
+
+    localized = _localize_error(raw, code)
+    if localized:
+        try:
+            obj = json.loads(localized.decode("utf-8"))
+            err = obj.get("error") if isinstance(obj, dict) else None
+            if isinstance(err, dict):
+                message = str(err.get("message") or message)
+                err_type = str(err.get("type") or err_type)
+        except Exception:
+            pass
+
+    if not message:
+        message = raw.decode("utf-8", "ignore").strip()[:220] or f"上游返回 HTTP {code}"
+    return code, err_type, message
+
+
+def _oa_error(
+    status: int,
+    message: str,
+    err_type: str = "invalid_request_error",
+    extra_headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    """与 aistudio-api 的 OpenAI 兼容错误格式完全一致。
+
+    aistudio-api 的格式：{"error": {"message": ..., "type": ..., "code": <HTTP 状态码数字>}}
+    其中 type 取值：authentication_error / permission_error / rate_limit_error /
+                   invalid_request_error / api_error
+    """
+    return JSONResponse(
+        content={"error": {"message": message, "type": err_type, "code": status}},
+        status_code=status,
+        headers=dict(extra_headers or {}),
+    )
+
+
+def _slug_reject(message: str) -> JSONResponse:
+    return _oa_error(404, message, "invalid_request_error")
+
+
+def _error_fields(status: int, body: bytes) -> tuple[str, str]:
+    """从上游响应体里取 (error_type, error_message)，日志与前端共用一套口径。"""
+    if status < 400:
+        return "", ""
+    _, err_type, message = _parse_upstream_error(body, status)
+    return err_type, message[:300]
+
+
+def _stream_outcome(raw: bytes) -> dict[str, Any]:
+    """流结束后的统一判定：内嵌 error / 空流 / 正常，顺带解析正文与 usage。
+
+    「纯工具调用」正文本来就是空的，用 has_tool_calls 区分，避免误判为空流。
+    """
+    try:
+        text, finish, usage = cache_store.extract_reply(raw)
+        error = cache_store.extract_error(raw)
+        tools = cache_store.has_tool_calls(raw)
+    except Exception:
+        text, finish, usage, error, tools = "", None, None, None, False
+
+    if error:
+        code, err_type, message = error
+        return {
+            "kind": "error", "status": code, "type": err_type, "msg": message,
+            "text": text, "finish": finish, "usage": usage,
+        }
+    if not text and not tools:
+        return {
+            "kind": "empty", "status": 502, "type": "empty_response",
+            "msg": "上游返回了空回复（0 输出且无正文），请重试",
+            "text": text, "finish": finish, "usage": usage,
+        }
+    return {
+        "kind": "ok", "status": 200, "type": "", "msg": "",
+        "text": text, "finish": finish, "usage": usage,
+    }
+
+
+def _opt_ts(raw: str | None) -> float | None:
+    """周期参数（Unix 秒）：空值/非法值一律当「未传」，由 log_store 退化为不限。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _cache_replay_response(model: str, item: dict[str, Any]) -> JSONResponse:
+    payload = {
+        "id": "chatcmpl-cache",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": item.get("text") or ""},
+                "finish_reason": item.get("finish_reason") or "stop",
+            }
+        ],
+        "usage": item.get("usage") or {},
+    }
+    return JSONResponse(
+        content=payload,
+        headers={
+            "X-Gateway-Cache": "replay",
+            "X-Gateway-Cache-Key": item.get("key_id") or "",
+        },
+    )
+
+
+# ------------------------------------------------------------------ 虚拟缓存模型
+
+# 请求 <模型>-缓存 时，直接返回该 key 下 <模型> 的最新缓存，不打上游
+CACHE_SUFFIXES = ("-缓存", "-cache")
+
+
+def _cache_base_model(model: str) -> str | None:
+    """若 model 是缓存回放变体，返回去掉后缀的真实模型名；否则 None。"""
+    if not model:
+        return None
+    low = model.lower()
+    for suf in CACHE_SUFFIXES:
+        if low.endswith(suf.lower()):
+            base = model[: len(model) - len(suf)].strip()
+            return base or None
+    return None
+
+
+def _cache_model_name(model: str) -> str:
+    """缓存统一按基础模型归槽：流式扛截断- / 抗截断- 前缀都剥掉，避免槽碎片化。"""
+    name = model or ""
+    changed = True
+    while changed:
+        changed = False
+        for prefix in (SEGMENTED_PREFIX, "抗截断-"):
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+                changed = True
+    return name
+
+
+def _cache_miss_error(base_model: str, model: str) -> JSONResponse:
+    msg = (
+        f"该 key 下模型「{base_model}」还没有缓存内容。"
+        f"请先正常调用一次 {base_model}（不带后缀），成功后再请求 {model}。"
+    )
+    return _oa_error(404, msg, "invalid_request_error", {"X-Gateway-Cache": "miss"})
+
+
+async def _serve_cached_model(
+    api_key: str, base_model: str, requested_model: str, wants_stream: bool
+) -> Response:
+    """把缓存正文按 OpenAI 协议回给下游，支持流式与非流式。"""
+    item = cache_store.peek(api_key, _cache_model_name(base_model))
+    if not item:
+        return _cache_miss_error(base_model, requested_model)
+
+    text = item.get("text") or ""
+    finish = item.get("finish_reason") or "stop"
+    usage = item.get("usage") or {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }
+    _stats["cache_replay"] += 1
+
+    common_headers = {
+        "X-Gateway-Cache": "replay",
+        "X-Gateway-Cache-Key": item.get("key_id") or "",
+        # header 只能是 latin-1，模型名含中文必须 URL 编码
+        "X-Gateway-Cache-From": quote(base_model, safe=""),
+    }
+
+    if not wants_stream:
+        payload = {
+            "id": "chatcmpl-cache",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": requested_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": finish,
+                }
+            ],
+            "usage": usage,
+        }
+        return JSONResponse(content=payload, headers=common_headers)
+
+    async def gen():
+        first = {
+            "id": "chatcmpl-cache",
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": requested_model,
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+        }
+        yield ("data: " + json.dumps(first, ensure_ascii=False) + "\n\n").encode("utf-8")
+        last = {
+            "id": "chatcmpl-cache",
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": requested_model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+        }
+        yield ("data: " + json.dumps(last, ensure_ascii=False) + "\n\n").encode("utf-8")
+        if usage:
+            tail = {
+                "id": "chatcmpl-cache",
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": requested_model,
+                "choices": [],
+                "usage": usage,
+            }
+            yield ("data: " + json.dumps(tail, ensure_ascii=False) + "\n\n").encode("utf-8")
+        yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={**common_headers, "Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ------------------------------------------------------------------ 模型列表（追加缓存变体）
+
+_MODELS_CACHE: dict[str, Any] = {"at": 0.0, "ids": []}
+_MODELS_TTL = 60.0
+
+
+@app.get("/v1/models")
+async def list_models(request: Request) -> Response:
+    """透传上游模型列表，并追加每个模型的 <model>-缓存 回放变体。"""
+    assert _client is not None
+
+    # 与 proxy 一致的 slug 校验（这个路由独立注册，不走 proxy）
+    _host = _host_of(request)
+    _slug = _slug_of(_host)
+    if _slug and _slug != ADMIN_SLUG:
+        _allowed = _allowed_slug()
+        if _allowed and _slug != _allowed:
+            return _slug_reject("该地址已失效，请向管理员获取最新地址。")
+    _quick = _quick_guard(_host, request.method, "v1/models")
+    if _quick is not None:
+        return _quick
+
+    _key = _api_key(request)
+    if not token_store.verify(_key):
+        return _oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
+
+    url = _target("v1/models", request)
+    headers = _upstream_headers(_fwd_headers(request))
+    try:
+        resp = await _client.request("GET", url, headers=headers)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            {"error": {"message": f"gateway upstream error: {exc}"}}, status_code=502
+        )
+
+    if resp.status_code != 200:
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            headers=_back_headers(resp),
+        )
+
+    try:
+        data = json.loads(resp.content.decode("utf-8"))
+    except Exception:
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            headers=_back_headers(resp),
+        )
+
+    items = data.get("data")
+    if not isinstance(items, list):
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            headers=_back_headers(resp),
+        )
+
+    # 记录真实模型名（用于缓存列表展示）
+    real_ids = [str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")]
+    _MODELS_CACHE["at"] = time.time()
+    _MODELS_CACHE["ids"] = real_ids
+
+    existing = set(real_ids)
+    extra = []
+    for m in items:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("id")
+        if not mid or str(mid).endswith(CACHE_SUFFIXES):
+            continue
+        # 抗截断- / 流式扛截断- 只是同一真实模型的另一种传输方式，缓存统一走基础模型
+        if str(mid).startswith(("抗截断-", SEGMENTED_PREFIX)):
+            continue
+        alias = f"{mid}-缓存"
+        if alias in existing:
+            continue
+        existing.add(alias)
+        extra.append(
+            {
+                "id": alias,
+                "object": "model",
+                "created": m.get("created") or 0,
+                "owned_by": m.get("owned_by") or "gateway-cache",
+                "permission": [],
+                "root": mid,
+                "parent": mid,
+            }
+        )
+
+    if "查询额度" not in existing:
+        existing.add("查询额度")
+        extra.append(
+            {
+                "id": "查询额度",
+                "object": "model",
+                "created": 0,
+                "owned_by": "egg-relay",
+                "permission": [],
+                "root": "查询额度",
+                "parent": None,
+            }
+        )
+
+    data["data"] = items + extra
+    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    out_headers = _back_headers(resp)
+    out_headers.pop("content-length", None)
+    out_headers["content-length"] = str(len(body))
+    out_headers["X-Gateway-Cache-Models"] = str(len(extra))
+    return Response(content=body, status_code=200, headers=out_headers)
+
+
+# ------------------------------------------------------------------ 单密码登录页
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录设置页面</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f5f6f8;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1a1a1a}
+.card{width:100%;max-width:400px;padding:44px 36px;background:#fff;border-radius:18px;
+box-shadow:0 8px 32px rgba(0,0,0,.07)}
+h1{font-size:26px;font-weight:600;text-align:center;margin-bottom:6px}
+.sub{font-size:13px;color:#909399;text-align:center;margin-bottom:30px}
+.field{position:relative;margin-bottom:16px}
+input{width:100%;height:48px;padding:0 46px 0 16px;font-size:15px;border:1px solid #dcdfe6;
+border-radius:11px;outline:none;transition:border-color .2s,box-shadow .2s;background:#fff}
+input:focus{border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.12)}
+.toggle{position:absolute;right:14px;top:50%;transform:translateY(-50%);border:none;
+background:none;cursor:pointer;font-size:15px;color:#909399;padding:4px}
+button.submit{width:100%;height:48px;font-size:15px;font-weight:500;color:#fff;background:#3b82f6;
+border:none;border-radius:11px;cursor:pointer;transition:background .2s}
+button.submit:hover{background:#2563eb}
+button.submit:disabled{background:#93c5fd;cursor:not-allowed}
+.msg{margin-top:14px;font-size:13px;text-align:center;min-height:18px}
+.msg.err{color:#ef4444}
+.msg.ok{color:#10b981}
+.foot{margin-top:26px;font-size:12px;color:#b0b3b8;text-align:center}
+@media (prefers-color-scheme:dark){
+body{background:#141414;color:#e5e5e5}
+.card{background:#1e1e1e;box-shadow:0 8px 32px rgba(0,0,0,.45)}
+input{background:#262626;border-color:#3a3a3a;color:#e5e5e5}
+.sub,.toggle,.foot{color:#8b8f96}
+}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>登录控制台</h1>
+  <p class="sub">请输入管理员密码以进入 Egg Relay</p>
+  <form id="f">
+    <div class="field">
+      <input id="pw" type="password" placeholder="请输入您的管理员密码"
+             autocomplete="current-password" autofocus>
+      <button class="toggle" type="button" id="tg" title="显示/隐藏密码">&#128065;</button>
+    </div>
+    <button class="submit" type="submit" id="sb">立即登录</button>
+    <div class="msg" id="msg"></div>
+  </form>
+  <div class="foot">独立中转网关 · 无需 New API</div>
+</div>
+<script>
+var f=document.getElementById('f'),pw=document.getElementById('pw'),
+    sb=document.getElementById('sb'),msg=document.getElementById('msg'),
+    tg=document.getElementById('tg');
+tg.onclick=function(){pw.type=pw.type==='password'?'text':'password';};
+f.onsubmit=async function(e){
+  e.preventDefault();
+  msg.textContent='';msg.className='msg';
+  if(!pw.value){msg.textContent='请输入密码';msg.className='msg err';return;}
+  sb.disabled=true;sb.textContent='登录中...';
+  try{
+    var r=await fetch('/__gateway/login',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({password:pw.value})});
+    var j=await r.json().catch(function(){return {};});
+    if(r.ok&&j.success){
+      msg.textContent='登录成功，正在进入...';msg.className='msg ok';
+      location.replace('/admin');
+    }else{
+      msg.textContent=j.message||'密码错误';msg.className='msg err';
+      sb.disabled=false;sb.textContent='立即登录';
+    }
+  }catch(err){
+    msg.textContent='网络错误，请重试';msg.className='msg err';
+    sb.disabled=false;sb.textContent='立即登录';
+  }
+};
+</script>
+</body>
+</html>"""
+
+
+def _is_admin_entry(request: Request) -> bool:
+    host = _host_of(request)
+    if not _is_public(request) and host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    slug = _slug_of(host)
+    return slug == ADMIN_SLUG or host == DOMAIN_SUFFIX.lstrip(".")
+
+
+@app.get("/login")
+async def custom_login_page(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return HTMLResponse(LOGIN_HTML, headers={"Cache-Control": "no-store"})
+
+
+_LOGIN_FAILS: dict[str, list[float]] = {}
+_LOGIN_MAX_FAILS = 5
+_LOGIN_WINDOW = 300.0
+
+
+def _client_ip(request: Request) -> str:
+    return (
+        request.headers.get("cf-connecting-ip")
+        or (request.client.host if request.client else "")
+        or "unknown"
+    )
+
+
+def _login_blocked(ip: str) -> int:
+    """返回剩余锁定秒数；0 表示未锁定。"""
+    now = time.time()
+    ts = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_WINDOW]
+    _LOGIN_FAILS[ip] = ts
+    if len(ts) < _LOGIN_MAX_FAILS:
+        return 0
+    return int(_LOGIN_WINDOW - (now - ts[0])) + 1
+
+
+def _login_fail(ip: str) -> None:
+    _LOGIN_FAILS.setdefault(ip, []).append(time.time())
+
+
+def _login_success(ip: str) -> None:
+    _LOGIN_FAILS.pop(ip, None)
+
+
+async def _resolve_login_role(
+    payload: dict[str, Any], username: str, set_cookies: list[str] | None = None
+) -> tuple[int, int | None]:
+    uid_val: int | None = None
+    data = payload.get("data")
+    if isinstance(data, dict):
+        if data.get("id") is not None:
+            try:
+                uid_val = int(data["id"])
+            except (TypeError, ValueError):
+                pass
+        if data.get("role") is not None:
+            try:
+                return int(data["role"]), uid_val
+            except (TypeError, ValueError):
+                pass
+        nested = data.get("user")
+        if isinstance(nested, dict):
+            if uid_val is None and nested.get("id") is not None:
+                try:
+                    uid_val = int(nested["id"])
+                except (TypeError, ValueError):
+                    pass
+            if nested.get("role") is not None:
+                try:
+                    return int(nested["role"]), uid_val
+                except (TypeError, ValueError):
+                    pass
+    if _client is not None and set_cookies:
+        cookie_hdr = "; ".join(c.split(";", 1)[0].strip() for c in set_cookies if "=" in c)
+        if cookie_hdr:
+            try:
+                self_resp = await _client.get(
+                    f"{UPSTREAM}/api/user/self",
+                    headers={"Cookie": cookie_hdr},
+                )
+                if self_resp.status_code == 200:
+                    sj = json.loads(self_resp.content.decode("utf-8"))
+                    sdata = sj.get("data") if isinstance(sj, dict) else None
+                    if isinstance(sdata, dict):
+                        if uid_val is None and sdata.get("id") is not None:
+                            try:
+                                uid_val = int(sdata["id"])
+                            except (TypeError, ValueError):
+                                pass
+                        if sdata.get("role") is not None:
+                            return int(sdata["role"]), uid_val
+            except Exception:
+                pass
+    try:
+        import sqlite3
+
+        db = os.getenv("GATEWAY_NEWAPI_DB") or "./new-api/one-api.db"
+        if Path(db).is_file():
+            with contextlib.closing(sqlite3.connect(db, timeout=5.0)) as c:
+                row = c.execute(
+                    "select role, id from users where username=? limit 1", (username,)
+                ).fetchone()
+            if row:
+                if uid_val is None and row[1] is not None:
+                    uid_val = int(row[1])
+                if row[0] is not None:
+                    return int(row[0]), uid_val
+    except Exception:
+        pass
+    return (100 if username == "root" else 0), uid_val
+
+
+def _admin_password() -> str:
+    env_pw = (os.getenv("GATEWAY_ADMIN_PASSWORD") or "").strip()
+    if env_pw:
+        return env_pw
+    pw_file = cache_store.storage_path().parent / ".admin_password"
+    try:
+        if pw_file.is_file():
+            raw = pw_file.read_text(encoding="utf-8").strip()
+            if raw:
+                return raw
+    except Exception:
+        pass
+    gen = secrets.token_urlsafe(12)
+    try:
+        pw_file.parent.mkdir(parents=True, exist_ok=True)
+        pw_file.write_text(gen, encoding="utf-8")
+        print(f"[gateway] generated initial admin password in {pw_file}: {gen}", flush=True)
+    except Exception:
+        pass
+    return gen
+
+
+@app.post("/__gateway/login")
+async def gateway_login(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+
+    ip = _client_ip(request)
+    wait = _login_blocked(ip)
+    if wait > 0:
+        return _oa_error(
+            429,
+            f"登录失败次数过多，请 {wait} 秒后再试。",
+            "rate_limit_error",
+        )
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+
+    pwd = str(body.get("password") or "")
+    if not pwd:
+        return JSONResponse({"success": False, "message": "请输入密码"}, status_code=400)
+
+    expected = _admin_password()
+    if not hmac.compare_digest(pwd, expected):
+        _login_fail(ip)
+        return JSONResponse(
+            {"success": False, "message": "密码错误，请重试"},
+            status_code=401,
+        )
+
+    _login_success(ip)
+    resp = JSONResponse({"success": True, "uid": 1})
+    _issue_admin_cookie(resp, uid=1)
+    return resp
+
+
+@app.post("/__gateway/logout")
+async def gateway_logout(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    raw = request.headers.get("cookie") or ""
+    for part in raw.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() == _ADMIN_COOKIE:
+                _ADMIN_SESSIONS.pop(v.strip(), None)
+    resp = JSONResponse({"success": True})
+    resp.delete_cookie(_ADMIN_COOKIE, path="/")
+    return resp
+
+
+# ------------------------------------------------------------------ 朋友地址管理页
+
+SLUG_ADMIN_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>朋友地址管理</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;padding:40px 20px;background:#f5f6f8;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1a1a1a}
+.wrap{max-width:640px;margin:0 auto}
+h1{font-size:24px;font-weight:600;margin-bottom:8px}
+.desc{font-size:14px;color:#6b7280;margin-bottom:28px}
+.card{background:#fff;border-radius:14px;padding:24px;margin-bottom:18px;box-shadow:0 2px 12px rgba(0,0,0,.05)}
+.label{font-size:13px;color:#6b7280;margin-bottom:8px}
+.url{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;word-break:break-all;
+background:#f0f4ff;border:1px solid #dbe4ff;border-radius:9px;padding:14px;color:#1d4ed8}
+.row{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
+input{flex:1;min-width:180px;height:44px;padding:0 14px;font-size:15px;border:1px solid #dcdfe6;
+border-radius:10px;outline:none}
+input:focus{border-color:#3b82f6}
+button{height:44px;padding:0 20px;font-size:14px;font-weight:500;border:none;border-radius:10px;
+cursor:pointer;transition:background .2s}
+.b1{background:#3b82f6;color:#fff}
+.b1:hover{background:#2563eb}
+.b2{background:#eef2ff;color:#3b82f6}
+.b2:hover{background:#e0e7ff}
+.b3{background:#f3f4f6;color:#374151}
+.b3:hover{background:#e5e7eb}
+button:disabled{opacity:.6;cursor:default}
+.msg{margin-top:12px;font-size:13px;min-height:18px}
+.ok{color:#10b981}.err{color:#ef4444}
+.hint{font-size:12px;color:#9ca3af;margin-top:14px;line-height:1.7}
+@media (prefers-color-scheme:dark){
+body{background:#141414;color:#e5e5e5}
+.card{background:#1e1e1e;box-shadow:0 2px 12px rgba(0,0,0,.4)}
+.url{background:#1a2233;border-color:#2a3a55;color:#7ea6f0}
+input{background:#262626;border-color:#3a3a3a;color:#e5e5e5}
+.b3{background:#2a2a2a;color:#d1d5db}
+.desc,.label,.hint{color:#8b8f96}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a href="/dashboard/overview" style="display:inline-block;margin-bottom:14px;font-size:13px;color:#3b82f6;text-decoration:none">&#8592; 返回控制台</a>
+  <h1>朋友地址管理</h1>
+  <p class="desc">朋友入口走 Cloudflare 临时域名；换新后旧地址立即失效。</p>
+
+  <div class="card">
+    <div class="label">当前给朋友用的地址（临时域名·不含原域名）</div>
+    <div class="url" id="cur">加载中...</div>
+    <div class="row">
+      <button class="b1" id="rotateBtn" onclick="rotate()">换一个临时域名</button>
+      <button class="b2" onclick="copyUrl()">复制完整地址</button>
+    </div>
+    <div class="msg" id="msg"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">说明</div>
+    <div class="hint">
+      管理后台固定为 <b>https://admin.example.com</b>，永远不变。<br>
+      朋友的临时域名完全不含 <code>example.com</code>，且只放行 <code>/v1/*</code>。<br>
+      换新地址后，旧临时域名下一次请求即 404。<br>
+      带 <code>-缓存</code> 后缀的模型不消耗调用次数。
+    </div>
+  </div>
+</div>
+<script>
+function apiUrl(u){ return u ? u + '/v1' : ''; }
+function showUrl(u){
+  window.__quickUrl = u || '';
+  document.getElementById('cur').textContent =
+    u ? apiUrl(u) : '未启动（点击下方换一个即可生成）';
+}
+async function load(){
+  try{
+    var r = await fetch('/__gateway/quick-url');
+    if(r.status === 401){ location.href = '/login'; return; }
+    var j = await r.json();
+    showUrl(j.url || '');
+  }catch(e){
+    document.getElementById('cur').textContent = '读取失败';
+  }
+}
+async function rotate(){
+  var btn = document.getElementById('rotateBtn');
+  var m = document.getElementById('msg');
+  var old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在申请新临时隧道...';
+  m.textContent = ''; m.className = 'msg';
+  try{
+    var r = await fetch('/__gateway/quick-url/rotate', {method: 'POST'});
+    var j = await r.json().catch(function(){ return {}; });
+    if(r.ok && j.success){
+      showUrl(j.url);
+      m.textContent = '已换新地址，旧地址立即失效';
+      m.className = 'msg ok';
+    }else{
+      m.textContent = j.message || ('申请失败（HTTP ' + r.status + '）');
+      m.className = 'msg err';
+    }
+  }catch(e){
+    m.textContent = '网络错误，请重试';
+    m.className = 'msg err';
+  }
+  btn.disabled = false;
+  btn.textContent = old;
+}
+function copyUrl(){
+  var t = document.getElementById('cur').textContent || '';
+  var m = document.getElementById('msg');
+  if(t.indexOf('http') !== 0){
+    m.textContent = '还没有可复制的地址';
+    m.className = 'msg err';
+    return;
+  }
+  navigator.clipboard.writeText(t).then(function(){
+    m.textContent = '已复制: ' + t;
+    m.className = 'msg ok';
+  }).catch(function(){
+    m.textContent = '复制失败，请手动选中';
+    m.className = 'msg err';
+  });
+}
+load();
+</script>
+</body>
+</html>"""
+
+
+_ADMIN_SESSIONS: dict[str, float] = {}
+_ADMIN_COOKIE = "gw_admin"
+_ADMIN_TTL = 7 * 86400
+_EPHEMERAL_SECRET = secrets.token_bytes(32)
+
+
+def _admin_secret() -> bytes:
+    env_sec = (os.getenv("GATEWAY_ADMIN_SECRET") or "").strip()
+    if env_sec:
+        return env_sec.encode("utf-8")
+    sec_file = cache_store.storage_path().parent / ".admin_secret"
+    try:
+        if sec_file.is_file():
+            raw = sec_file.read_text(encoding="utf-8").strip()
+            if raw:
+                return raw.encode("utf-8")
+        sec_file.parent.mkdir(parents=True, exist_ok=True)
+        raw = secrets.token_hex(32)
+        tmp = sec_file.with_name(f".admin_secret.{os.getpid()}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, raw.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, sec_file)
+        return raw.encode("utf-8")
+    except Exception:
+        return _EPHEMERAL_SECRET
+
+
+def _sign_admin_token(exp: int, uid: int = 1) -> str:
+    payload = f"{uid}.{exp}"
+    sig = hmac.new(_admin_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _issue_admin_cookie(resp: Response, uid: int = 1) -> None:
+    exp = int(time.time() + _ADMIN_TTL)
+    token = _sign_admin_token(exp, uid=uid)
+    _ADMIN_SESSIONS[token] = float(exp)
+    resp.set_cookie(
+        _ADMIN_COOKIE, token, max_age=_ADMIN_TTL, httponly=True, samesite="lax", path="/"
+    )
+
+
+def _parse_admin_cookie(request: Request) -> tuple[bool, int | None]:
+    raw = request.headers.get("cookie") or ""
+    token = ""
+    for part in raw.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() == _ADMIN_COOKIE:
+                token = v.strip()
+                break
+    if not token:
+        return False, None
+    exp = _ADMIN_SESSIONS.get(token)
+    if exp:
+        if time.time() > exp:
+            _ADMIN_SESSIONS.pop(token, None)
+            return False, None
+        parts = token.split(".")
+        if len(parts) == 3 and parts[0].isdigit():
+            return True, int(parts[0])
+        return True, None
+    parts = token.split(".")
+    if len(parts) == 3:
+        uid_str, exp_str, sig = parts
+        try:
+            uid_val = int(uid_str)
+            exp_ts = int(exp_str)
+        except ValueError:
+            return False, None
+        if time.time() > exp_ts:
+            return False, None
+        expected = hmac.new(
+            _admin_secret(), f"{uid_str}.{exp_str}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(sig, expected):
+            return True, uid_val
+        return False, None
+    if len(parts) == 2:
+        exp_str, sig = parts
+        try:
+            exp_ts = int(exp_str)
+        except ValueError:
+            return False, None
+        if time.time() > exp_ts:
+            return False, None
+        expected = hmac.new(_admin_secret(), exp_str.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected), None
+    return False, None
+
+
+def _admin_cookie_ok(request: Request) -> bool:
+    ok, _ = _parse_admin_cookie(request)
+    return ok
+
+
+@app.get("/slug")
+async def slug_admin_page(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return RedirectResponse(url="/login", status_code=302)
+    return HTMLResponse(SLUG_ADMIN_HTML, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/__gateway/slug")
+async def slug_get(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    try:
+        cur = SLUG_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        cur = ""
+    return JSONResponse({"success": True, "slug": cur})
+
+
+@app.post("/__gateway/slug")
+async def slug_set(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    slug = str(body.get("slug") or "").strip().lower()
+    if not re.match(r"^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$", slug):
+        return JSONResponse(
+            {"success": False, "message": "名字只能用 3-32 位小写字母、数字、连字符，首尾须为字母或数字"},
+            status_code=400,
+        )
+    try:
+        SLUG_FILE.write_text(slug, encoding="ascii")
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"success": False, "message": f"写入失败: {exc}"}, status_code=500)
+    return JSONResponse({"success": True, "slug": slug})
+
+
+# ------------------------------------------------------------------ 临时域名（quick tunnel）
+
+
+def _stop_quick_tunnels() -> None:
+    """只杀带 --url http://127.0.0.1:3001 的 cloudflared，绝不碰 egg-relay 命名隧道。"""
+    if os.name != "nt":
+        return
+    script = (
+        "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | "
+        "Where-Object { $_.CommandLine -like '*--url http://127.0.0.1:3001*' "
+        "-and $_.CommandLine -notlike '*egg-relay*' } | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    )
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
+def _start_quick_tunnel() -> None:
+    """清空代理变量后后台拉起 quick tunnel，日志写进 QUICK_LOG_FILE。"""
+    env = os.environ.copy()
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(key, None)
+    env["NO_PROXY"] = "*"
+    try:
+        QUICK_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        QUICK_LOG_FILE.write_text("", encoding="utf-8")
+    except Exception:
+        pass
+    subprocess.Popen(
+        [
+            str(CLOUDFLARED_EXE),
+            "tunnel",
+            "--no-autoupdate",
+            "--edge-ip-version", "4",
+            "--protocol", "http2",
+            "--logfile", str(QUICK_LOG_FILE),
+            "--url", QUICK_TUNNEL_TARGET,
+        ],
+        cwd=str(CLOUDFLARED_EXE.parent),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _wait_quick_url(timeout: float = 20.0) -> str:
+    """从 quick tunnel 日志里等出 https://xxx.trycloudflare.com 并原子落盘。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            text = QUICK_LOG_FILE.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            text = ""
+        match = _QUICK_URL_RE.search(text)
+        if match:
+            url = match.group(0).rstrip("/")
+            try:
+                QUICK_URL_FILE.parent.mkdir(parents=True, exist_ok=True)
+                tmp = QUICK_URL_FILE.with_suffix(QUICK_URL_FILE.suffix + ".tmp")
+                tmp.write_text(url, encoding="utf-8")
+                os.replace(tmp, QUICK_URL_FILE)
+            except Exception:
+                pass
+            return url
+        time.sleep(0.5)
+    return ""
+
+
+def _rotate_quick_tunnel() -> str:
+    _stop_quick_tunnels()
+    _start_quick_tunnel()
+    return _wait_quick_url(20.0)
+
+
+@app.get("/__gateway/quick-url")
+async def quick_url_get(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    url = _read_quick_url()
+    return JSONResponse(
+        {"success": True, "url": url, "api_url": f"{url}/v1" if url else ""}
+    )
+
+
+@app.post("/__gateway/quick-url/rotate")
+async def quick_url_rotate(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    url = await asyncio.to_thread(_rotate_quick_tunnel)
+    if not url:
+        return JSONResponse(
+            {
+                "success": False,
+                "message": f"20 秒内没拿到新临时地址，请查看日志：{QUICK_LOG_FILE}",
+            },
+            status_code=504,
+        )
+    return JSONResponse({"success": True, "url": url, "api_url": f"{url}/v1"})
+
+
+
+async def _fetch_known_models() -> list[str]:
+    """配额页面要展示的模型清单：优先用运行时缓存，否则直接拉取上游 /v1/models。"""
+    ids = list(_MODELS_CACHE.get("ids") or [])
+    if ids:
+        return _dedup_models(ids)
+    if _client is not None:
+        try:
+            r = await _client.get(
+                f"{UPSTREAM}/v1/models",
+                headers=_upstream_headers({}),
+                timeout=8.0,
+            )
+            if r.status_code == 200:
+                j = json.loads(r.content.decode("utf-8"))
+                items = j.get("data") if isinstance(j, dict) else None
+                if isinstance(items, list):
+                    fetched = [
+                        str(m.get("id"))
+                        for m in items
+                        if isinstance(m, dict) and m.get("id")
+                    ]
+                    if fetched:
+                        _MODELS_CACHE["ids"] = fetched
+                        _MODELS_CACHE["at"] = time.time()
+                        return _dedup_models(fetched)
+        except Exception:
+            pass
+    return _dedup_models(_known_models())
+
+
+def _known_models() -> list[str]:
+    """同步兜底模型清单：优先用运行时缓存。"""
+    ids = list(_MODELS_CACHE.get("ids") or [])
+    if ids:
+        return _dedup_models(ids)
+    return []
+
+
+def _load_token_index() -> tuple[dict[str, dict[str, str]], bool]:
+    """优先读原生 token_store；若指定了 GATEWAY_NEWAPI_DB（测试/迁移）则兼容读取。"""
+    db = (os.getenv("GATEWAY_NEWAPI_DB") or "").strip()
+    if db and Path(db).is_file():
+        out: dict[str, dict[str, str]] = {}
+        try:
+            import sqlite3
+
+            with contextlib.closing(sqlite3.connect(db, timeout=5.0)) as c:
+                try:
+                    rows = c.execute(
+                        "select name, key from tokens where deleted_at is null"
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = c.execute("select name, key from tokens").fetchall()
+            for name, key in rows:
+                if not key:
+                    continue
+                full = "sk-" + str(key)
+                kid = hashlib.sha256(full.encode("utf-8")).hexdigest()[:16]
+                out[kid] = {"name": str(name or ""), "key": full}
+            return out, True
+        except Exception:
+            pass
+    return token_store.index_active(), True
+
+
+def _token_index() -> dict[str, dict[str, str]]:
+    """建立活跃 key_id -> {name, key} 映射。"""
+    out, _ = _load_token_index()
+    return out
+
+
+def _token_display_index() -> dict[str, dict[str, Any]]:
+    """tokens 全量的 key_id -> {name, deleted}，用于缓存与日志展示。"""
+    db = (os.getenv("GATEWAY_NEWAPI_DB") or "").strip()
+    if db and Path(db).is_file():
+        out: dict[str, dict[str, Any]] = {}
+        try:
+            import sqlite3
+
+            with contextlib.closing(sqlite3.connect(db, timeout=5.0)) as c:
+                rows = c.execute("select name, key, deleted_at from tokens").fetchall()
+            for name, key, deleted_at in rows:
+                if not key:
+                    continue
+                kid = hashlib.sha256(("sk-" + str(key)).encode("utf-8")).hexdigest()[:16]
+                out[kid] = {"name": str(name or "").strip(), "deleted": bool(deleted_at)}
+            return out
+        except Exception:
+            pass
+    return token_store.display_index()
+
+
+def _all_token_names() -> dict[str, str]:
+    """tokens 表全量（含已软删除）的 key_id -> name，仅用于日志显示真实名字。"""
+    return {
+        kid: str(info["name"])
+        for kid, info in _token_display_index().items()
+        if info.get("name")
+    }
+
+
+_ADMIN_QUOTA_FLOOR = 500_000_000_000
+_ADMIN_QUOTA_TARGET = 5_000_000_000_000
+
+
+def _ensure_admin_unlimited_quota(db_path: str | None = None) -> int:
+    """确保 New API 数据库中管理员账号（role >= 10）永不因钱包额度归零而受阻。"""
+    try:
+        import sqlite3
+
+        db = db_path or os.getenv("GATEWAY_NEWAPI_DB") or "./new-api/one-api.db"
+        if not Path(db).is_file():
+            return 0
+        c = sqlite3.connect(db, timeout=5.0)
+        try:
+            cur = c.execute(
+                "UPDATE users SET quota = ? WHERE role >= 10 AND (quota IS NULL OR quota < ?)",
+                (_ADMIN_QUOTA_TARGET, _ADMIN_QUOTA_FLOOR),
+            )
+            changed = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            if changed:
+                c.commit()
+            return changed
+        finally:
+            c.close()
+    except Exception:
+        return 0
+
+
+_TOKEN_IDX_CACHE: dict[str, Any] = {"at": 0.0, "data": {}}
+
+
+def _token_index_cached() -> dict[str, dict[str, str]]:
+    now = time.time()
+    if now - float(_TOKEN_IDX_CACHE["at"]) > 60:
+        _ensure_admin_unlimited_quota()
+        _TOKEN_IDX_CACHE["data"] = _token_index()
+        _TOKEN_IDX_CACHE["at"] = now
+    return _TOKEN_IDX_CACHE["data"]
+
+
+def _key_label(api_key: str) -> tuple[str, str]:
+    """返回 (key_id, 显示名)。"""
+    kid = quota_store.key_id(api_key)
+    info = _token_index_cached().get(kid) or {}
+    return kid, (info.get("name") or quota_store.key_preview(api_key))
+
+
+def _dedup_models(known: list[str]) -> list[str]:
+    """把 流式扛截断- / 抗截断- 折叠成基础模型名，去重后按名称排序。"""
+    out: list[str] = []
+    for m in known:
+        base = cache_store._base_model(m)
+        if base and base not in out:
+            out.append(base)
+    return sorted(out)
+
+
+@app.get("/__gateway/quota/model-defaults")
+async def quota_model_defaults_get(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    cfg = quota_store.get_model_defaults()
+    rows = []
+    for m in await _fetch_known_models():
+        custom = cfg["model_defaults"].get(m)
+        rows.append(
+            {
+                "model": m,
+                "custom": custom,
+                "effective": (custom if custom is not None else cfg["fallback_default"]),
+            }
+        )
+    return JSONResponse(
+        {
+            "success": True,
+            "rows": rows,
+            "fallback_default": cfg["fallback_default"],
+        }
+    )
+
+
+@app.post("/__gateway/quota/model-defaults")
+async def quota_model_defaults_set(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+
+    # 设置兜底默认值
+    if "fallback_default" in body:
+        try:
+            n = int(body["fallback_default"])
+        except Exception:
+            return JSONResponse({"success": False, "message": "必须是整数"}, status_code=400)
+        quota_store.set_fallback_default(n)
+
+    model = str(body.get("model") or "").strip()
+    if model:
+        raw = body.get("n", None)
+        if raw is None or str(raw).strip() == "":
+            quota_store.set_model_default(model, None)
+        else:
+            try:
+                n = int(raw)
+            except Exception:
+                return JSONResponse({"success": False, "message": "必须是整数"}, status_code=400)
+            quota_store.set_model_default(model, n)
+
+    cfg = quota_store.get_model_defaults()
+    rows = []
+    for m in await _fetch_known_models():
+        custom = cfg["model_defaults"].get(m)
+        rows.append(
+            {
+                "model": m,
+                "custom": custom,
+                "effective": (custom if custom is not None else cfg["fallback_default"]),
+            }
+        )
+    return JSONResponse(
+        {"success": True, "rows": rows, "fallback_default": cfg["fallback_default"]}
+    )
+
+
+@app.get("/__gateway/quota/keys")
+async def quota_keys(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    keys = quota_store.list_all_keys()
+    idx, db_ok = _load_token_index()
+    if db_ok:
+        keys = [k for k in keys if k["key_id"] in idx]
+    for k in keys:
+        info = idx.get(k["key_id"]) or {}
+        k["name"] = info.get("name") or ""
+        k["key"] = info.get("key") or ""
+    # 把 New API 里有、但还没被调用过的密钥也补进来，方便提前设配额
+    seen = {k["key_id"] for k in keys}
+    for kid, info in idx.items():
+        if kid in seen:
+            continue
+        keys.append(
+            {
+                "key_id": kid,
+                "name": info.get("name") or "",
+                "key": info.get("key") or "",
+                "preview": quota_store.key_preview(info.get("key") or ""),
+                "default": quota_store.default_quota(),
+                "custom_models": 0,
+                "total_used": 0,
+                "updated_at": 0,
+            }
+        )
+    return JSONResponse({"success": True, "keys": keys})
+
+
+@app.get("/__gateway/quota")
+async def quota_get(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    key = (request.query_params.get("key") or "").strip()
+    if not key:
+        return JSONResponse({"success": False, "message": "缺少 key"}, status_code=400)
+    known = await _fetch_known_models()
+    data = quota_store.summary(key, known)
+    return JSONResponse({"success": True, **data})
+
+
+@app.post("/__gateway/quota/default")
+async def quota_set_default(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    key = str(body.get("key") or "").strip()
+    if not key:
+        return JSONResponse({"success": False, "message": "缺少 key"}, status_code=400)
+    try:
+        n = int(body.get("n"))
+    except Exception:
+        return JSONResponse({"success": False, "message": "次数必须是整数"}, status_code=400)
+    quota_store.set_default(key, n)
+    known = _known_models()
+    return JSONResponse({"success": True, **quota_store.summary(key, known)})
+
+
+@app.post("/__gateway/quota/model")
+async def quota_set_model(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+    key = str(body.get("key") or "").strip()
+    model = str(body.get("model") or "").strip()
+    if not key or not model:
+        return JSONResponse({"success": False, "message": "缺少 key 或 model"}, status_code=400)
+
+    known = _known_models()
+    # n 为空 / null 表示「取消该模型的个性化，回落到默认」
+    raw = body.get("n", None)
+    if raw is None or str(raw).strip() == "":
+        quota_store.remove_model(key, model)
+    else:
+        try:
+            n = int(raw)
+        except Exception:
+            return JSONResponse({"success": False, "message": "次数必须是整数"}, status_code=400)
+        quota_store.set_model(key, model, n)
+    return JSONResponse({"success": True, **quota_store.summary(key, known)})
+
+
+@app.post("/__gateway/quota/reset")
+async def quota_reset(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    key = str(body.get("key") or "").strip()
+    if not key:
+        return JSONResponse({"success": False, "message": "缺少 key"}, status_code=400)
+    model = body.get("model")
+    quota_store.reset(key, str(model) if model else None)
+    known = _known_models()
+    return JSONResponse({"success": True, **quota_store.summary(key, known)})
+
+
+QUOTA_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>模型次数配额</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;padding:36px 20px;background:#f5f6f8;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1a1a1a}
+.wrap{max-width:860px;margin:0 auto}
+h1{font-size:24px;font-weight:600;margin-bottom:6px}
+.desc{font-size:13px;color:#6b7280;margin-bottom:24px}
+.card{background:#fff;border-radius:14px;padding:22px;margin-bottom:16px;box-shadow:0 2px 12px rgba(0,0,0,.05)}
+.label{font-size:13px;color:#6b7280;margin-bottom:8px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+select,input{height:40px;padding:0 12px;font-size:14px;border:1px solid #dcdfe6;border-radius:9px;outline:none;background:#fff}
+select{min-width:260px}
+input:focus,select:focus{border-color:#3b82f6}
+input[type=number]{width:110px}
+button{height:40px;padding:0 16px;font-size:13px;font-weight:500;border:none;border-radius:9px;cursor:pointer}
+.b1{background:#3b82f6;color:#fff}.b1:hover{background:#2563eb}
+.b2{background:#eef2ff;color:#3b82f6}.b2:hover{background:#e0e7ff}
+.b3{background:#f3f4f6;color:#374151}.b3:hover{background:#e5e7eb}
+table{width:100%;border-collapse:collapse;margin-top:6px}
+th,td{padding:11px 8px;text-align:left;font-size:13px;border-bottom:1px solid #f0f1f3}
+th{font-size:12px;color:#6b7280;font-weight:500}
+td.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px}
+.tag{display:inline-block;padding:1px 7px;border-radius:5px;font-size:11px;margin-left:6px}
+.tag-c{background:#eef2ff;color:#3b82f6}
+.tag-d{background:#f3f4f6;color:#9ca3af}
+.bar{height:5px;border-radius:3px;background:#eef0f3;overflow:hidden;margin-top:5px;width:120px}
+.bar>i{display:block;height:100%;background:#3b82f6}
+.bar.warn>i{background:#f59e0b}
+.bar.danger>i{background:#ef4444}
+.msg{font-size:13px;min-height:18px;margin-top:10px}
+.ok{color:#10b981}.err{color:#ef4444}
+.hint{font-size:12px;color:#9ca3af;margin-top:12px;line-height:1.7}
+@media (prefers-color-scheme:dark){
+body{background:#141414;color:#e5e5e5}
+.card{background:#1e1e1e;box-shadow:0 2px 12px rgba(0,0,0,.4)}
+select,input{background:#262626;border-color:#3a3a3a;color:#e5e5e5}
+th,td{border-bottom-color:#2a2a2a}
+.b3{background:#2a2a2a;color:#d1d5db}
+.bar{background:#2a2a2a}
+.desc,.label,.hint,th{color:#8b8f96}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a href="/dashboard/overview" style="display:inline-block;margin-bottom:14px;font-size:13px;color:#3b82f6;text-decoration:none">&#8592; 返回控制台</a>
+  <h1>模型次数配额</h1>
+  <p class="desc">按密钥给每个模型单独设次数；留空表示用「默认次数」。缓存回放不计次。</p>
+
+  <div class="card">
+    <div class="label">选择密钥</div>
+    <div class="row">
+      <select id="keySel"></select>
+      <button class="b3" onclick="reloadKeys()">刷新</button>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <span class="label" style="margin:0">默认次数</span>
+      <input type="number" id="defInp" placeholder="100">
+      <button class="b1" onclick="saveDefault()">保存默认</button>
+      <button class="b2" onclick="resetAll()">重置全部已用</button>
+    </div>
+    <div class="msg" id="msg"></div>
+  </div>
+
+  <div class="card">
+    <div class="label">模型默认配额（新建密钥自动继承这套）</div>
+    <div class="row" style="margin-bottom:14px">
+      <span class="label" style="margin:0">兜底默认</span>
+      <input type="number" id="fallbackInp" placeholder="100">
+      <button class="b1" onclick="saveFallback()">保存兜底</button>
+    </div>
+    <table>
+      <thead><tr><th>模型</th><th>默认配额</th><th>说明</th></tr></thead>
+      <tbody id="defaultTbody"><tr><td colspan="3" style="color:#9ca3af">加载中...</td></tr></tbody>
+    </table>
+    <div class="hint">
+      这里设的是<b>所有密钥共享</b>的模型默认值。留空 = 跟随「兜底默认」。<br>
+      单个密钥还能在下面的表格里再单独覆盖，覆盖优先于这里。
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label">各模型配额</div>
+    <table>
+      <thead><tr><th>模型</th><th>上限</th><th>已用</th><th>剩余</th><th></th></tr></thead>
+      <tbody id="tbody"><tr><td colspan="5" style="color:#9ca3af">加载中...</td></tr></tbody>
+    </table>
+    <div class="hint">
+      「上限」留空 = 跟随默认次数。填 -1 = 该模型不限次数。<br>
+      改完立即生效，无需重启。点「重置」只清该模型的已用计数。
+    </div>
+  </div>
+</div>
+<script>
+var curKey = '';
+function msg(t, ok){
+  var m=document.getElementById('msg');
+  m.textContent=t; m.className='msg '+(ok===false?'err':'ok');
+}
+async function api(path, opt){
+  var r = await fetch(path, opt);
+  return await r.json();
+}
+async function reloadKeys(){
+  var j = await api('/__gateway/quota/keys');
+  var sel = document.getElementById('keySel');
+  var keys = (j.keys||[]);
+  if(!keys.length){
+    sel.innerHTML = '<option value="">（还没有任何密钥被使用过）</option>';
+    return;
+  }
+  var html='';
+  keys.forEach(function(k){
+    var label = (k.name || k.preview || k.key_id) + '  ·  已用 ' + k.total_used;
+    html += '<option value="' + (k.key || k.preview || k.key_id) + '">' + label + '</option>';
+  });
+  sel.innerHTML = html;
+  if(!curKey) curKey = keys[0].key || keys[0].preview || keys[0].key_id;
+  sel.value = curKey;
+  sel.onchange = function(){ curKey = sel.value; loadQuota(); };
+  loadQuota();
+}
+async function loadQuota(){
+  if(!curKey){ return; }
+  var j = await api('/__gateway/quota?key=' + encodeURIComponent(curKey));
+  if(!j.success){ msg(j.message||'读取失败', false); return; }
+  document.getElementById('defInp').value = j.default;
+  render(j.rows);
+}
+function render(rows){
+  var tb = document.getElementById('tbody');
+  if(!rows || !rows.length){
+    tb.innerHTML = '<tr><td colspan="5" style="color:#9ca3af">还没有调用记录</td></tr>';
+    return;
+  }
+  var html='';
+  rows.forEach(function(r){
+    var q = r.quota;
+    var unlimited = (q === -1);
+    var pct = unlimited ? 0 : (q>0 ? Math.min(100, Math.round(r.used*100/q)) : 100);
+    var cls = unlimited ? '' : (pct>=100 ? 'danger' : (pct>=80 ? 'warn' : ''));
+    var remainTxt = unlimited ? '不限' : r.remaining;
+    var srcLabel = r.source === 'personal' ? '个性化' : (r.source === 'model_default' ? '模型默认' : '兜底');
+    var tagCls = r.source === 'personal' ? 'tag-c' : 'tag-d';
+    var tag = '<span class="tag ' + tagCls + '">' + srcLabel + '</span>';
+    html += '<tr>'
+      + '<td class="mono">' + r.model + tag + '</td>'
+      + '<td><input type="number" data-model="' + r.model + '" value="' + (r.personal ? q : '') + '" placeholder="' + q + '" style="width:96px"></td>'
+      + '<td>' + r.used + '<div class="bar ' + cls + '"><i style="width:' + pct + '%"></i></div></td>'
+      + '<td>' + remainTxt + '</td>'
+      + '<td><button class="b3" data-reset="' + r.model + '">重置</button></td>'
+      + '</tr>';
+  });
+  tb.innerHTML = html;
+  tb.querySelectorAll('input[data-model]').forEach(function(inp){
+    inp.onchange = function(){ saveModel(inp.dataset.model, inp.value); };
+  });
+  tb.querySelectorAll('button[data-reset]').forEach(function(btn){
+    btn.onclick = function(){ resetOne(btn.dataset.reset); };
+  });
+}
+async function loadModelDefaults(){
+  var j = await api('/__gateway/quota/model-defaults');
+  if(!j.success) return;
+  document.getElementById('fallbackInp').value = j.fallback_default;
+  var tb = document.getElementById('defaultTbody');
+  var html = '';
+  (j.rows||[]).forEach(function(r){
+    var isCustom = (r.custom !== null && r.custom !== undefined);
+    html += '<tr>'
+      + '<td class="mono">' + r.model + '</td>'
+      + '<td><input type="number" data-dm="' + r.model + '" value="' + (isCustom ? r.custom : '') + '" placeholder="' + r.effective + '" style="width:110px"></td>'
+      + '<td style="font-size:12px;color:#8b8f96">' + (isCustom ? '自定义' : '跟随兜底 ' + r.effective) + '</td>'
+      + '</tr>';
+  });
+  tb.innerHTML = html || '<tr><td colspan="3" style="color:#9ca3af">无模型</td></tr>';
+  tb.querySelectorAll('input[data-dm]').forEach(function(inp){
+    inp.onchange = function(){ saveModelDefault(inp.dataset.dm, inp.value); };
+  });
+}
+async function saveModelDefault(model, val){
+  var j = await api('/__gateway/quota/model-defaults', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({model: model, n: (val===''? null : parseInt(val,10))})});
+  if(j.success){ loadModelDefaults(); load(); msg(model + ' 的默认配额已更新'); }
+  else { msg(j.message||'保存失败', false); }
+}
+async function saveFallback(){
+  var v = document.getElementById('fallbackInp').value;
+  var j = await api('/__gateway/quota/model-defaults', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({fallback_default: (v===''?100:parseInt(v,10))})});
+  if(j.success){ loadModelDefaults(); load(); msg('兜底默认已更新'); }
+  else { msg(j.message||'保存失败', false); }
+}
+async function saveDefault(){
+  var v = document.getElementById('defInp').value;
+  var j = await api('/__gateway/quota/default', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({key: curKey, n: v===''?100:parseInt(v,10)})});
+  if(j.success){ document.getElementById('defInp').value=j.default; render(j.rows); msg('默认次数已保存'); }
+  else { msg(j.message||'保存失败', false); }
+}
+async function saveModel(model, val){
+  var j = await api('/__gateway/quota/model', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({key: curKey, model: model, n: (val===''? null : parseInt(val,10))})});
+  if(j.success){ render(j.rows); msg(val===''? (model+' 已回落到默认') : (model+' 上限已设为 '+val)); }
+  else { msg(j.message||'保存失败', false); }
+}
+async function resetOne(model){
+  var j = await api('/__gateway/quota/reset', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({key: curKey, model: model})});
+  if(j.success){ render(j.rows); msg(model+' 已用已清零'); }
+  else { msg(j.message||'重置失败', false); }
+}
+async function resetAll(){
+  var j = await api('/__gateway/quota/reset', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({key: curKey})});
+  if(j.success){ render(j.rows); msg('全部已用已清零'); }
+  else { msg(j.message||'重置失败', false); }
+}
+loadModelDefaults();
+reloadKeys();
+</script>
+</body>
+</html>"""
+
+
+@app.get("/quota")
+async def quota_page(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return RedirectResponse(url="/login", status_code=302)
+    return HTMLResponse(QUOTA_HTML, headers={"Cache-Control": "no-store"})
+
+
+LOGS_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>调用日志</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;padding:36px 20px;background:#f5f6f8;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1a1a1a}
+.wrap{max-width:1100px;margin:0 auto}
+h1{font-size:24px;font-weight:600;margin-bottom:6px}
+.desc{font-size:13px;color:#6b7280;margin-bottom:24px}
+.card{background:#fff;border-radius:14px;padding:22px;margin-bottom:16px;box-shadow:0 2px 12px rgba(0,0,0,.05)}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.label{font-size:13px;color:#6b7280}
+select,input{height:40px;padding:0 12px;font-size:14px;border:1px solid #dcdfe6;border-radius:9px;outline:none;background:#fff}
+select{min-width:240px}
+button{height:40px;padding:0 16px;font-size:13px;font-weight:500;border:none;border-radius:9px;cursor:pointer}
+.b1{background:#3b82f6;color:#fff}.b1:hover{background:#2563eb}
+.b3{background:#f3f4f6;color:#374151}.b3:hover{background:#e5e7eb}
+.stats{display:flex;gap:26px;flex-wrap:wrap;margin-top:4px}
+.stat b{font-size:20px;font-weight:600;display:block}
+.stat span{font-size:12px;color:#6b7280}
+.cycle{font-size:13px;font-family:ui-monospace,Menlo,monospace;color:#374151;
+padding:6px 12px;border:1px solid #e5e7eb;border-radius:9px;background:#fafafa;white-space:nowrap}
+table{width:100%;border-collapse:collapse;margin-top:4px}
+th,td{padding:10px 8px;text-align:left;font-size:13px;border-bottom:1px solid #f0f1f3;vertical-align:top}
+th{font-size:12px;color:#6b7280;font-weight:500;white-space:nowrap}
+td.mono{font-family:ui-monospace,Menlo,monospace;font-size:12px}
+td.num{font-family:ui-monospace,Menlo,monospace;font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.s-ok{color:#10b981;font-weight:500}
+.s-err{color:#ef4444;font-weight:500}
+.s-warn{color:#f59e0b;font-weight:500}
+.tip{cursor:help;border-bottom:1px dotted currentColor}
+.tag{display:inline-block;padding:1px 7px;border-radius:5px;font-size:11px}
+.t-cache{background:#ecfdf5;color:#10b981}
+.t-stream{background:#eff6ff;color:#3b82f6}
+.t-plain{background:#f3f4f6;color:#9ca3af}
+.t-err{background:#fef2f2;color:#ef4444}
+.empty{color:#9ca3af;font-size:13px;padding:20px 0;text-align:center}
+.hint{font-size:12px;color:#9ca3af;margin-top:12px;line-height:1.7}
+@media (prefers-color-scheme:dark){
+body{background:#141414;color:#e5e5e5}
+.card{background:#1e1e1e;box-shadow:0 2px 12px rgba(0,0,0,.4)}
+select,input{background:#262626;border-color:#3a3a3a;color:#e5e5e5}
+th,td{border-bottom-color:#2a2a2a}
+.b3{background:#2a2a2a;color:#d1d5db}
+.desc,.label,.hint,th,.stat span{color:#8b8f96}
+.t-plain{background:#2a2a2a;color:#9ca3af}
+.cycle{background:#262626;border-color:#3a3a3a;color:#d1d5db}
+td.num{color:#c9ccd1}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a href="/dashboard/overview" style="display:inline-block;margin-bottom:14px;font-size:13px;color:#3b82f6;text-decoration:none">&#8592; 返回控制台</a>
+  <h1>调用日志</h1>
+  <p class="desc">按密钥查看每一次调用。缓存回放不消耗次数，会标成「缓存」。</p>
+
+  <div class="card">
+    <div class="row">
+      <span class="label">密钥</span>
+      <select id="keySel"><option value="">全部</option></select>
+      <span class="label">模型</span>
+      <select id="modelSel"><option value="">全部</option></select>
+      <button class="b1" onclick="load()">刷新</button>
+      <button class="b3" onclick="toggleErr()" id="errBtn">只看失败</button>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <span class="label">周期</span>
+      <span id="cycleLabel" class="cycle">-</span>
+      <button class="b3" onclick="shiftCycle(-1)">上一周期</button>
+      <button class="b1" onclick="shiftCycle(0)">当前周期</button>
+      <button class="b3" onclick="shiftCycle(1)">下一周期</button>
+      <button class="b3" onclick="showAll()" id="allBtn">全部记录</button>
+    </div>
+    <div class="stats" id="stats" style="margin-top:18px"></div>
+  </div>
+
+  <div class="card">
+    <table>
+      <thead><tr>
+        <th>时间</th><th>密钥</th><th>模型</th><th>状态</th><th>耗时</th><th>类型</th><th>输入</th><th>输出</th><th>总Token</th><th>说明</th>
+      </tr></thead>
+      <tbody id="tbody"><tr><td colspan="10" class="empty">加载中...</td></tr></tbody>
+    </table>
+    <div class="hint">统计与列表默认按「每天 16:00 换日」的周期口径，可切上一/下一周期或看全部。<br>最多显示最近 300 条；持久保留最近 7 个 16:00 周期，网关重启不丢。<b>鼠标悬停状态码</b>可看具体错误内容，悬停 Token 数可看入/出/总明细。<br>Token 列为「-」表示上游这次没返回 usage，或这是一次缓存回放（不消耗新 Token）。499 = 下游客户端主动断开（客户端超时或用户停止），不算服务端故障。New API 自带的「通用日志」看不到缓存回放和配额拒绝，这里才有。</div>
+  </div>
+</div>
+<script>
+var onlyErr = false, keys = [];
+var cycleMode = 'cycle', cycleOffset = 0, cycleStart = 0, cycleEnd = 0;
+function pad2(n){ return n < 10 ? '0' + n : '' + n; }
+// 16:00 分界：当前时间 < 16:00 时，本周期从昨天 16:00 开始
+function cycleAnchor(offset){
+  var now = new Date();
+  var d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 16, 0, 0, 0);
+  if(now.getTime() < d.getTime()){ d.setDate(d.getDate() - 1); }
+  d.setDate(d.getDate() + (offset || 0));
+  return d;
+}
+function syncCycle(){
+  var all = document.getElementById('allBtn');
+  if(cycleMode !== 'cycle'){
+    document.getElementById('cycleLabel').textContent = '全部记录（不限时间）';
+    all.className = 'b1';
+    return;
+  }
+  var s = cycleAnchor(cycleOffset);
+  var e = new Date(s.getTime());
+  e.setDate(e.getDate() + 1);
+  cycleStart = Math.floor(s.getTime() / 1000);
+  cycleEnd = Math.floor(e.getTime() / 1000);
+  document.getElementById('cycleLabel').textContent =
+    pad2(s.getMonth() + 1) + '-' + pad2(s.getDate()) + ' 16:00 ~ '
+    + pad2(e.getMonth() + 1) + '-' + pad2(e.getDate()) + ' 16:00';
+  all.className = 'b3';
+}
+function shiftCycle(n){
+  cycleMode = 'cycle';
+  cycleOffset = (n === 0) ? 0 : cycleOffset + n;
+  syncCycle();
+  load();
+}
+function showAll(){
+  cycleMode = 'all';
+  syncCycle();
+  load();
+}
+function fmtTime(ts){
+  var d = new Date(ts * 1000);
+  var p = function(n){ return n<10?'0'+n:n; };
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '
+    + p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+}
+function fmtMs(ms){
+  if(ms >= 1000) return (ms/1000).toFixed(1)+'s';
+  return Math.round(ms)+'ms';
+}
+function fmtNum(n){
+  return Number(n || 0).toLocaleString();
+}
+function tokCell(v, tip){
+  var title = tip ? ' title="' + esc(tip) + '"' : '';
+  if(v === null || v === undefined) return '<td class="mono num"' + title + '>-</td>';
+  return '<td class="mono num"' + title + '>' + Number(v).toLocaleString() + '</td>';
+}
+function tokCells(r){
+  if(r.is_cache){
+    var cacheTip = '缓存命中（未消耗新 Token）';
+    return tokCell(null, cacheTip) + tokCell(null, cacheTip) + tokCell(null, cacheTip);
+  }
+  var p = r.prompt_tokens, c = r.completion_tokens, t = r.total_tokens;
+  var miss = function(v){ return v === null || v === undefined; };
+  if(miss(p) && miss(c) && miss(t)){
+    var noTip = '上游未返回 usage';
+    return tokCell(null, noTip) + tokCell(null, noTip) + tokCell(null, noTip);
+  }
+  var detail = '输入 ' + Number(p || 0).toLocaleString()
+    + ' / 输出 ' + Number(c || 0).toLocaleString()
+    + ' / 总 ' + Number(t || 0).toLocaleString();
+  return tokCell(p, detail) + tokCell(c, detail) + tokCell(t, detail);
+}
+function esc(s){
+  return String(s||'').replace(/[&<>"]/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
+  });
+}
+async function loadKeys(){
+  var r = await fetch('/__gateway/quota/keys');
+  var j = await r.json();
+  keys = j.keys || [];
+  var sel = document.getElementById('keySel');
+  var html = '<option value="">全部</option>';
+  keys.forEach(function(k){
+    html += '<option value="' + k.key_id + '">' + esc(k.name || k.preview || k.key_id) + '</option>';
+  });
+  sel.innerHTML = html;
+}
+async function load(){
+  var kid = document.getElementById('keySel').value;
+  var model = document.getElementById('modelSel').value;
+  var q = '/__gateway/logs?limit=300';
+  if(cycleMode === 'cycle'){ q += '&start_ts=' + cycleStart + '&end_ts=' + cycleEnd; }
+  if(kid) q += '&key_id=' + encodeURIComponent(kid);
+  if(model) q += '&model=' + encodeURIComponent(model);
+  if(onlyErr) q += '&only_error=1';
+
+  var r = await fetch(q);
+  var j = await r.json();
+  renderStats(j.stats || {});
+  renderRows(j.logs || []);
+  if(!model && j.models){ renderModels(j.models); }
+}
+function renderStats(s){
+  document.getElementById('stats').innerHTML =
+    '<div class="stat"><b>' + (s.total||0) + '</b><span>总请求</span></div>' +
+    '<div class="stat"><b style="color:#10b981">' + (s.ok||0) + '</b><span>成功</span></div>' +
+    '<div class="stat"><b style="color:#ef4444">' + (s.error||0) + '</b><span>失败</span></div>' +
+    '<div class="stat"><b style="color:#3b82f6">' + (s.cache_hits||0) + '</b><span>缓存回放</span></div>' +
+    '<div class="stat"><b>' + fmtNum(s.prompt_tokens) + '</b><span>输入 Token</span></div>' +
+    '<div class="stat"><b>' + fmtNum(s.completion_tokens) + '</b><span>输出 Token</span></div>' +
+    '<div class="stat"><b>' + fmtNum(s.total_tokens) + '</b><span>总 Token</span></div>';
+}
+function renderModels(models){
+  var sel = document.getElementById('modelSel');
+  var cur = sel.value;
+  var html = '<option value="">全部</option>';
+  models.forEach(function(m){ html += '<option value="' + esc(m) + '">' + esc(m) + '</option>'; });
+  sel.innerHTML = html;
+  sel.value = cur;
+}
+function renderRows(rows){
+  var tb = document.getElementById('tbody');
+  if(!rows.length){
+    tb.innerHTML = '<tr><td colspan="10" class="empty">没有记录</td></tr>';
+    return;
+  }
+  var html = '';
+  rows.forEach(function(r){
+    var ok = r.status === 200;
+    var cls = ok ? 's-ok' : (r.status === 499 ? 's-warn' : 's-err');
+    var tip = r.error_message || (ok ? '请求成功' : '无详细信息');
+    var typeTag = r.is_cache
+      ? '<span class="tag t-cache">缓存</span>'
+      : (r.is_stream ? '<span class="tag t-stream">流式</span>' : '<span class="tag t-plain">非流</span>');
+    var note = '';
+    if(r.error_type){ note += '<span class="tag t-err">' + esc(r.error_type) + '</span> '; }
+    if(r.error_message){ note += esc(r.error_message.length > 60 ? r.error_message.slice(0,60)+'…' : r.error_message); }
+    if(!note && r.quota_limit !== null && r.quota_limit !== undefined){
+      note = '额度 ' + r.quota_used + ' / ' + r.quota_limit;
+    }
+    html += '<tr>'
+      + '<td class="mono">' + fmtTime(r.ts) + '</td>'
+      + '<td>' + esc(r.key_name || r.key_id) + '</td>'
+      + '<td class="mono">' + esc(r.model) + '</td>'
+      + '<td class="' + cls + ' tip" title="' + esc(tip) + '">' + r.status + '</td>'
+      + '<td>' + fmtMs(r.duration_ms) + '</td>'
+      + '<td>' + typeTag + '</td>'
+      + tokCells(r)
+      + '<td style="font-size:12px;color:#8b8f96">' + note + '</td>'
+      + '</tr>';
+  });
+  tb.innerHTML = html;
+}
+function toggleErr(){
+  onlyErr = !onlyErr;
+  document.getElementById('errBtn').textContent = onlyErr ? '显示全部' : '只看失败';
+  load();
+}
+(async function(){
+  syncCycle();
+  await loadKeys();
+  document.getElementById('keySel').onchange = load;
+  document.getElementById('modelSel').onchange = load;
+  await load();
+  setInterval(load, 5000);
+})();
+</script>
+</body>
+</html>"""
+
+
+@app.get("/logs")
+async def logs_page(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return RedirectResponse(url="/login", status_code=302)
+    return HTMLResponse(LOGS_HTML, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/__gateway/logs")
+async def logs_api(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    kid = (request.query_params.get("key_id") or "").strip() or None
+    model = (request.query_params.get("model") or "").strip() or None
+    only_err = (request.query_params.get("only_error") or "").strip() in ("1", "true", "yes")
+    try:
+        limit = int(request.query_params.get("limit") or 300)
+    except ValueError:
+        limit = 300
+    limit = max(1, min(limit, 1000))
+    start_ts = _opt_ts(request.query_params.get("start_ts"))
+    end_ts = _opt_ts(request.query_params.get("end_ts"))
+    rows = log_store.query(kid, model, only_err, limit, start_ts, end_ts)
+
+    # 密钥可能已被删除：用全量 token 表把脱敏名补成真实名字（只影响展示）
+    names = _all_token_names()
+    logs = []
+    for row in rows:
+        item = dict(row)
+        name = str(item.get("key_name") or "").strip()
+        if not name or name.startswith("sk-****"):
+            real = names.get(str(item.get("key_id") or ""))
+            if real:
+                item["key_name"] = real
+        logs.append(item)
+
+    key_list = [{"key_id": k, "name": v} for k, v in sorted(names.items(), key=lambda kv: kv[1])]
+    return JSONResponse(
+        {
+            "success": True,
+            "stats": log_store.stats(kid, model, only_err, start_ts, end_ts),
+            "models": log_store.models_of(kid, start_ts, end_ts),
+            "keys": key_list,
+            "logs": logs,
+        }
+    )
+
+
+# ------------------------------------------------------------------ 管理接口（仅本地）
+
+
+@app.get("/admin")
+async def native_admin_page(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return RedirectResponse(url="/login", status_code=302)
+    return HTMLResponse(admin_ui.ADMIN_HTML, headers={"Cache-Control": "no-store"})
+
+
+def _require_admin_api(request: Request) -> Response | None:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _is_public(request) and _host_of(request) in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if not _admin_cookie_ok(request):
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    return None
+
+
+@app.get("/__gateway/health")
+async def health(request: Request) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    return {
+        "ok": True,
+        "upstream": UPSTREAM,
+        "grace": GRACE,
+        "interval": INTERVAL,
+        "stats": _stats,
+        "cache": cache_store.stats(),
+    }
+
+
+@app.get("/__gateway/debug")
+async def debug_host(request: Request) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    host = _host_of(request)
+    return {
+        "raw_host_header": request.headers.get("host"),
+        "parsed_host": host,
+        "suffix": DOMAIN_SUFFIX,
+        "slug": _slug_of(host),
+        "allowed_slug": _allowed_slug(),
+        "admin_slug": ADMIN_SLUG,
+        "slug_file": str(SLUG_FILE),
+        "slug_file_exists": SLUG_FILE.exists(),
+        "is_public": _is_public(request),
+    }
+
+
+@app.get("/__gateway/cache")
+async def cache_list(request: Request) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    items = cache_store.list_all()
+    names = _token_display_index()
+    for it in items:
+        kid = str(it.get("key_id") or "")
+        info = names.get(kid)
+        if info:
+            if info.get("name"):
+                it["key_name"] = info["name"]
+            it["key_deleted"] = bool(info.get("deleted"))
+    return {"stats": cache_store.stats(), "items": items}
+
+
+@app.get("/__gateway/cache/one")
+async def cache_one(request: Request, key: str, model: str) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    item = cache_store.peek(key, model)
+    if not item:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return item
+
+
+@app.post("/__gateway/cache/arm")
+async def cache_arm(request: Request, key: str, model: str) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    item = cache_store.arm(key, model)
+    if not item:
+        return JSONResponse({"error": "no cache for this key+model"}, status_code=404)
+    return {"armed": True, "model": model, "key_id": item.get("key_id"), "chars": item.get("chars")}
+
+
+@app.post("/__gateway/cache/disarm")
+async def cache_disarm(request: Request, key: str, model: str) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    return {"disarmed": cache_store.disarm(key, model)}
+
+
+@app.delete("/__gateway/cache")
+async def cache_clear(
+    request: Request,
+    key: str | None = None,
+    key_id: str | None = None,
+    model: str | None = None,
+) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    if key_id is not None:
+        kid_clean = key_id.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{16}", kid_clean):
+            return JSONResponse({"error": "invalid key_id"}, status_code=400)
+        return {"removed": cache_store.clear(model=model, key_id_val=kid_clean)}
+    return {"removed": cache_store.clear(key, model)}
+
+
+@app.get("/api/token/")
+async def api_token_list(request: Request) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    return {"success": True, "data": {"items": token_store.list_all()}}
+
+
+@app.post("/api/token/")
+async def api_token_create(request: Request) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    name = str((body or {}).get("name") or "friend").strip()
+    item = token_store.create(name)
+    _TOKEN_IDX_CACHE["at"] = 0.0
+    return {"success": True, "data": item}
+
+
+@app.post("/api/token/{token_id}/toggle")
+async def api_token_toggle(request: Request, token_id: int) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    item = token_store.toggle(token_id)
+    if not item:
+        return JSONResponse({"success": False, "message": "密钥不存在"}, status_code=404)
+    _TOKEN_IDX_CACHE["at"] = 0.0
+    return {"success": True, "data": item}
+
+
+@app.post("/api/token/{token_id}/toggle-search")
+async def api_token_toggle_search(request: Request, token_id: int) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    item = token_store.toggle_web_search(token_id)
+    if not item:
+        return JSONResponse({"success": False, "message": "密钥不存在"}, status_code=404)
+    return {"success": True, "data": item}
+
+
+_SEARCH_TOOL_TYPES = frozenset(
+    {
+        "google_search",
+        "google_search_retrieval",
+        "web_search",
+        "google_search_and_image_search",
+        "image_search",
+    }
+)
+_SEARCH_NATIVE_KEYS = (
+    "googleSearch",
+    "google_search",
+    "googleSearchRetrieval",
+    "google_search_retrieval",
+)
+
+
+def _strip_search_tools_from_body(body: bytes) -> bytes:
+    if not body:
+        return body
+    try:
+        obj = json.loads(body)
+        if not isinstance(obj, dict):
+            return body
+        changed = "web_search_options" in obj
+        obj.pop("web_search_options", None)
+        tools = obj.get("tools")
+        if isinstance(tools, list):
+            kept = []
+            for t in tools:
+                if not isinstance(t, dict):
+                    kept.append(t)
+                    continue
+                t_type = str(t.get("type") or "").strip().lower()
+                if t_type in _SEARCH_TOOL_TYPES:
+                    changed = True
+                    continue
+                cleaned = {k: v for k, v in t.items() if k not in _SEARCH_NATIVE_KEYS}
+                if len(cleaned) != len(t):
+                    changed = True
+                if not cleaned:
+                    continue
+                kept.append(cleaned)
+            if kept:
+                obj["tools"] = kept
+            else:
+                obj.pop("tools", None)
+        if not changed:
+            return body
+        return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    except Exception:
+        return body
+
+
+@app.delete("/api/token/{token_id}")
+async def api_token_delete(request: Request, token_id: int) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    ok = token_store.delete(token_id)
+    _TOKEN_IDX_CACHE["at"] = 0.0
+    if not ok:
+        return JSONResponse({"success": False, "message": "密钥不存在"}, status_code=404)
+    return {"success": True}
+
+
+# ------------------------------------------------------------------ 模型短时连续报错熔断冷却
+
+_MODEL_ERR_THRESHOLD = max(1, int(os.getenv("GATEWAY_MODEL_ERR_THRESHOLD", "3")))
+_MODEL_ERR_WINDOW = max(10.0, float(os.getenv("GATEWAY_MODEL_ERR_WINDOW", "120")))
+_MODEL_COOLDOWN_SEC = max(10.0, float(os.getenv("GATEWAY_MODEL_COOLDOWN_SEC", "300")))
+_MODEL_CIRCUIT: dict[str, dict[str, Any]] = {}
+
+
+def _circuit_slot(model: str) -> str:
+    return cache_store._base_model(model or "")
+
+
+def _model_cooldown_remaining(model: str) -> int:
+    slot = _circuit_slot(model)
+    if not slot:
+        return 0
+    st = _MODEL_CIRCUIT.get(slot)
+    if not st:
+        return 0
+    rem = float(st.get("cooldown_until") or 0) - time.time()
+    if rem <= 0:
+        return 0
+    return int(rem) + 1
+
+
+def _record_model_error(model: str, status_code: int = 502) -> int:
+    """记录一次上游报错；短时间内连续报错达到阈值返回触发的冷却秒数，否则返回 0。"""
+    if status_code in (400, 404, 422, 499):
+        return 0
+    slot = _circuit_slot(model)
+    if not slot:
+        return 0
+    now = time.time()
+    st = _MODEL_CIRCUIT.setdefault(slot, {"fails": [], "cooldown_until": 0.0})
+    fails = [t for t in st.get("fails", []) if now - t <= _MODEL_ERR_WINDOW]
+    fails.append(now)
+    if len(fails) >= _MODEL_ERR_THRESHOLD:
+        st["fails"] = []
+        st["cooldown_until"] = now + _MODEL_COOLDOWN_SEC
+        return int(_MODEL_COOLDOWN_SEC)
+    st["fails"] = fails
+    return 0
+
+
+def _record_model_success(model: str) -> None:
+    slot = _circuit_slot(model)
+    if slot:
+        _MODEL_CIRCUIT.pop(slot, None)
+
+
+MY_QUOTA_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>我的额度查询 - Egg Relay</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f7fa; color: #111827; padding: 28px 16px; }
+  .wrap { max-width: 780px; margin: 0 auto; }
+  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  .sub { color: #6b7280; font-size: 13px; margin-bottom: 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  input { flex: 1; min-width: 240px; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 9px; font-size: 14px; font-family: ui-monospace, monospace; }
+  button { padding: 10px 18px; border-radius: 9px; border: 0; background: #2563eb; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid #e5e7eb; text-align: left; }
+  th { color: #6b7280; font-weight: 600; font-size: 12px; }
+  .mono { font-family: ui-monospace, monospace; font-size: 12px; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+  .ok { background: #dcfce7; color: #166534; }
+  .warn { background: #fef3c7; color: #92400e; }
+  .err { background: #fee2e2; color: #991b1b; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>我的 API 额度查询</h1>
+    <div class="sub">输入你自己的 sk- 密钥，查看剩余调用次数、联网搜索权限与模型冷却状态</div>
+    <form id="f" class="row">
+      <input id="k" type="password" placeholder="粘贴你的 sk-... 密钥" autocomplete="off" />
+      <button id="btn" type="submit">查询额度</button>
+    </form>
+    <div id="msg" style="margin-top:10px;font-size:13px;color:#dc2626"></div>
+  </div>
+  <div id="res" class="card hidden"></div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+$('f').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const key = $('k').value.trim();
+  $('msg').textContent = '';
+  $('res').classList.add('hidden');
+  if (!key) { $('msg').textContent = '请输入 sk- 密钥'; return; }
+  $('btn').disabled = true;
+  try {
+    const r = await fetch('/__gateway/my-quota', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key})
+    });
+    const d = await r.json();
+    if (!r.ok || !d.success) throw new Error(d.message || '查询失败');
+    const st = d.stats || {};
+    const rows = d.models || [];
+    $('res').innerHTML = `
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div><b>${esc(d.name)}</b> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span></div>
+        <div style="font-size:12px;color:#6b7280">累计请求 ${esc(st.total ?? 0)} · 成功 ${esc(st.ok ?? 0)} · Token ${esc(st.total_tokens ?? 0)}</div>
+      </div>
+      <table>
+        <thead><tr><th>模型</th><th>已用</th><th>上限</th><th>剩余</th><th>状态</th></tr></thead>
+        <tbody>
+          ${rows.map(m => `<tr>
+            <td class="mono">${esc(m.model)}</td>
+            <td>${esc(m.used)}</td>
+            <td>${esc(m.limit)}</td>
+            <td><b>${esc(m.remaining)}</b></td>
+            <td>${m.cooldown_remaining > 0 ? `<span class="tag warn">冷却中 ${esc(m.cooldown_remaining)}s</span>` : (m.remaining > 0 ? '<span class="tag ok">可用</span>' : '<span class="tag err">已耗尽</span>')}</td>
+          </tr>`).join('') || '<tr><td colspan="5">暂无模型数据</td></tr>'}
+        </tbody>
+      </table>`;
+    $('res').classList.remove('hidden');
+  } catch (err) {
+    $('msg').textContent = err && err.message ? err.message : String(err);
+  } finally {
+    $('btn').disabled = false;
+  }
+});
+</script>
+</body>
+</html>"""
+
+
+@app.get("/my")
+async def my_quota_page(request: Request) -> Response:
+    host = _host_of(request)
+    slug = _slug_of(host)
+    if slug and slug != ADMIN_SLUG:
+        allowed = _allowed_slug()
+        if allowed and slug != allowed:
+            return _slug_reject("该地址已失效，请向管理员获取最新地址。")
+    reject = _quick_guard(host, "GET", "my")
+    if reject is not None:
+        return reject
+    return HTMLResponse(MY_QUOTA_HTML, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/__gateway/my-quota")
+async def my_quota_api(request: Request) -> Response:
+    host = _host_of(request)
+    slug = _slug_of(host)
+    if slug and slug != ADMIN_SLUG:
+        allowed = _allowed_slug()
+        if allowed and slug != allowed:
+            return _slug_reject("该地址已失效，请向管理员获取最新地址。")
+    reject = _quick_guard(host, "POST", "__gateway/my-quota")
+    if reject is not None:
+        return reject
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    key = str((body or {}).get("key") or _api_key(request) or "").strip()
+    tok = token_store.verify(key)
+    if not tok:
+        return JSONResponse({"success": False, "message": "密钥无效或已被禁用"}, status_code=401)
+    known = await _fetch_known_models()
+    summary = quota_store.summary(key, known)
+    for m in summary.get("models") or []:
+        m["cooldown_remaining"] = _model_cooldown_remaining(str(m.get("model") or ""))
+    kid = quota_store.key_id(key)
+    st = log_store.stats(kid)
+    return JSONResponse(
+        {
+            "success": True,
+            "name": tok.get("name") or "",
+            "allow_web_search": bool(tok.get("allow_web_search", True)),
+            "stats": st,
+            **summary,
+        }
+    )
+
+
+async def _serve_quota_query_model(
+    api_key: str,
+    tok: dict[str, Any] | None,
+    stream: bool,
+) -> Response:
+    known = await _fetch_known_models()
+    summary = quota_store.summary(api_key, known)
+    kid = quota_store.key_id(api_key)
+    st = log_store.stats(kid)
+    name = (tok or {}).get("name") or quota_store.key_preview(api_key)
+    search_flag = "允许" if (tok or {}).get("allow_web_search", True) else "禁止"
+    lines = [
+        f"**密钥：{name}**",
+        f"- 联网搜索权限：{search_flag}",
+        f"- 默认每模型上限：{summary.get('default', 0)} 次",
+        f"- 累计调用：{st.get('total', 0)} 次（成功 {st.get('ok', 0)} 次，总 Token {st.get('total_tokens', 0)}）",
+        "",
+        "| 模型 | 已用 | 上限 | 剩余 | 状态 |",
+        "|---|---:|---:|---:|---|",
+    ]
+    for m in summary.get("models") or []:
+        mname = str(m.get("model") or "")
+        cd = _model_cooldown_remaining(mname)
+        status = f"冷却中 {cd}s" if cd > 0 else ("可用" if (m.get("remaining") or 0) > 0 else "已耗尽")
+        lines.append(f"| {mname} | {m.get('used', 0)} | {m.get('limit', 0)} | {m.get('remaining', 0)} | {status} |")
+    if not (summary.get("models") or []):
+        lines.append("| 暂无模型记录 | - | - | - | - |")
+    text = "\n".join(lines)
+    entry = {"text": text, "finish_reason": "stop", "usage": None}
+    if not stream:
+        return _cache_replay_response("查询额度", entry)
+
+    async def _gen():
+        frame = {
+            "id": "chatcmpl-quota",
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": "查询额度",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
+        }
+        yield ("data: " + json.dumps(frame, ensure_ascii=False) + "\n\n").encode("utf-8")
+        end_frame = {
+            "id": "chatcmpl-quota",
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": "查询额度",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+        yield ("data: " + json.dumps(end_frame, ensure_ascii=False) + "\n\n").encode("utf-8")
+        yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Egg-Quota-Check": "1"},
+    )
+
+
+# ------------------------------------------------------------------ 主代理
+
+
+@app.api_route(
+    "/{path:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+)
+async def proxy(request: Request, path: str) -> Response:
+    assert _client is not None
+    _stats["requests"] += 1
+
+    body = await request.body()
+    headers = _fwd_headers(request)
+    url = _target(path, request)
+    method = request.method
+
+    normalized = path.rstrip("/")
+    is_chat = normalized.endswith("v1/chat/completions")
+
+    # ---------- /api/* 后台代理：服务端注入已验签的管理员 uid，不信任客户端 gw_uid ----------
+    if normalized.startswith("api/") and _is_admin_entry(request):
+        ok, signed_uid = _parse_admin_cookie(request)
+        if ok and signed_uid is not None:
+            headers["New-Api-User"] = str(signed_uid)
+
+    # ---------- 朋友子域名：校验当天 slug + 只放行 /v1 ----------
+    host = _host_of(request)
+    slug = _slug_of(host)
+    if slug and slug != ADMIN_SLUG:
+        allowed = _allowed_slug()
+        if allowed and slug != allowed:
+            return _slug_reject("该地址已失效，请向管理员获取最新地址。")
+        if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
+            return _slug_reject("该地址只提供 /v1 API 服务。")
+
+    # ---------- 临时域名（*.trycloudflare.com）：只认当前那一个，且只放行 /v1 ----------
+    reject = _quick_guard(host, method, normalized)
+    if reject is not None:
+        return reject
+
+    # ---------- 管理后台入口隔离：非 /v1 与管理接口一律不透传上游，防止串入上游 Web UI ----------
+    if _is_admin_entry(request) and not (
+        normalized.startswith("v1/")
+        or normalized == "v1"
+        or normalized.startswith("__gateway/")
+        or normalized.startswith("api/")
+    ):
+        if method in ("GET", "HEAD"):
+            if _admin_cookie_ok(request):
+                return RedirectResponse(url="/admin", status_code=302)
+            return RedirectResponse(url="/login", status_code=302)
+        return JSONResponse({"error": "not found"}, status_code=404)
+
+    wants_stream = False
+    if is_chat and body:
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict):
+                wants_stream = bool(parsed.get("stream"))
+        except Exception:
+            pass
+
+    # 思考强度强制改写（上游的 low 会被客户端传的 high 顶掉，这里兜住）
+    if is_chat and body and FORCE_THINKING:
+        body = _rewrite_thinking(body)
+
+    # 流式补 include_usage，否则上游不回 usage，日志里 Token 永远是空的
+    if is_chat and wants_stream and body:
+        body = _ensure_stream_usage(body)
+
+    api_key = _api_key(request)
+    _verified_tok: dict[str, Any] | None = None
+    if method != "OPTIONS" and (normalized.startswith("v1/") or is_chat):
+        _verified_tok = token_store.verify(api_key)
+        if not _verified_tok:
+            return _oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
+
+    if is_chat and body and _verified_tok is not None and not _verified_tok.get("allow_web_search", True):
+        body = _strip_search_tools_from_body(body)
+
+    headers = _upstream_headers(headers)
+    model = _model_of(body) if is_chat else ""
+
+    # ---------- 非 chat 路径：纯透传 ----------
+    if not is_chat:
+        _stats["passthrough"] += 1
+        try:
+            resp = await _client.request(method, url, headers=headers, content=body)
+        except Exception as exc:  # noqa: BLE001
+            return _oa_error(502, f"网关连接上游失败，请稍后重试（{str(exc)[:100]}）", "api_error")
+
+        return Response(
+            content=resp.content,
+            status_code=resp.status_code,
+            headers=_back_headers(resp),
+        )
+
+    _t0 = time.time()
+    _kid, _kname = _key_label(api_key) if api_key else ("anonymous", "")
+
+    # ---------- 虚拟模型：查询额度（不消耗配额，不打上游） ----------
+    if is_chat and model == "查询额度":
+        q_resp = await _serve_quota_query_model(api_key, _verified_tok, wants_stream)
+        log_store.record(
+            key_id=_kid, key_name=_kname, model=model,
+            status=200, duration_ms=(time.time() - _t0) * 1000,
+            is_cache=True, is_stream=wants_stream,
+        )
+        return q_resp
+
+    # ---------- 虚拟缓存模型：<model>-缓存 直接回放，不打上游 ----------
+    if is_chat and model:
+        base = _cache_base_model(model)
+        if base is not None:
+            cached_resp = await _serve_cached_model(api_key, base, model, wants_stream)
+            log_store.record(
+                key_id=_kid, key_name=_kname, model=model,
+                status=cached_resp.status_code,
+                duration_ms=(time.time() - _t0) * 1000,
+                is_cache=True, is_stream=wants_stream,
+                error_type="" if cached_resp.status_code == 200 else "invalid_request_error",
+            )
+            return cached_resp
+
+    # ---------- 缓存重放（显式 arm，一次性；不占配额，必须在配额检查之前） ----------
+    if not wants_stream:
+        replay = cache_store.take(api_key, model)
+        if replay:
+            _stats["cache_replay"] += 1
+            log_store.record(
+                key_id=_kid, key_name=_kname, model=model,
+                status=200, duration_ms=(time.time() - _t0) * 1000,
+                is_cache=True, is_stream=False,
+            )
+            return _cache_replay_response(model, replay)
+
+    # ---------- 模型连续报错熔断冷却检查 ----------
+    if is_chat and model:
+        rem_cd = _model_cooldown_remaining(model)
+        if rem_cd > 0:
+            cd_msg = (
+                f"模型「{model}」短时间内连续报错，已自动冷却禁用，"
+                f"请 {rem_cd} 秒后重试（约 {max(1, (rem_cd + 59) // 60)} 分钟）。"
+            )
+            log_store.record(
+                key_id=_kid, key_name=_kname, model=model,
+                status=429, duration_ms=(time.time() - _t0) * 1000,
+                error_type="model_cooldown",
+                error_message=cd_msg,
+            )
+            return _oa_error(
+                429,
+                cd_msg,
+                "model_cooldown",
+                extra_headers={"Retry-After": str(rem_cd)},
+            )
+
+    # ---------- 模型次数配额（缓存回放不占配额） ----------
+    if is_chat and model:
+        allowed, used, quota = quota_store.check(api_key, model)
+        if not allowed:
+            log_store.record(
+                key_id=_kid, key_name=_kname, model=model,
+                status=429, duration_ms=(time.time() - _t0) * 1000,
+                error_type="rate_limit_error",
+                error_message=f"已用 {used} / 上限 {quota}",
+                quota_used=used, quota_limit=quota,
+            )
+            return _oa_error(
+                429,
+                f"模型「{model}」的调用次数已用完（已用 {used} / 上限 {quota}）。",
+                "rate_limit_error",
+                extra_headers={"X-Gateway-Quota-Used": str(used), "X-Gateway-Quota-Limit": str(quota)},
+            )
+
+    # ---------- 流式：透传 + SSE 注释心跳 + 收集正文 ----------
+    if wants_stream:
+        _stats["keepalive_stream"] += 1
+        return StreamingResponse(
+            _sse_with_ping(
+                method, url, headers, body, api_key, model, _kid, _kname, _t0,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-Gateway-Mode": "sse-ping",
+            },
+        )
+
+    # ---------- 非流式：先直等 GRACE，超时转 "\\n" 保活 ----------
+    task = asyncio.create_task(_client.request(method, url, headers=headers, content=body))
+    try:
+        resp = await asyncio.wait_for(asyncio.shield(task), GRACE)
+    except asyncio.TimeoutError:
+        _stats["keepalive_nonstream"] += 1
+        return StreamingResponse(
+            _newline_keepalive(
+                task, api_key, model, body, _kid, _kname, _t0,
+            ),
+            media_type="application/json",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-Gateway-Mode": "newline-keepalive",
+            },
+        )
+    except Exception:
+        if not task.done():
+            task.cancel()
+        raise
+
+    out_body = resp.content
+    usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out_body)
+    if is_chat and resp.status_code >= 400:
+        localized = _localize_error(out_body, resp.status_code)
+        if localized is not None:
+            out_body = localized
+    if is_chat and model:
+        err_type, err_msg = _error_fields(resp.status_code, resp.content)
+        if resp.status_code >= 400:
+            _record_model_error(model, resp.status_code)
+        else:
+            _record_model_success(model)
+        log_store.record(
+            key_id=_kid, key_name=_kname, model=model,
+            status=resp.status_code,
+            duration_ms=(time.time() - _t0) * 1000,
+            is_cache=False, is_stream=False,
+            error_type=err_type,
+            error_message=err_msg,
+            usage=usage,
+        )
+    out_headers = _back_headers(resp)
+    if out_body is not resp.content:
+        out_headers["content-length"] = str(len(out_body))
+    return Response(
+        content=out_body,
+        status_code=resp.status_code,
+        headers=out_headers,
+    )
+
+
+# ------------------------------------------------------------------ 缓存落库
+
+
+def _save_from_response(
+    api_key: str, model: str, resp: httpx.Response, body: bytes, *,
+    is_stream: bool, content: bytes | None = None,
+) -> dict[str, int] | None:
+    """成功打到上游时记一次用量并存缓存，返回规范化 usage（拿不到返回 None）。
+
+    正文为空（纯 tool_calls、空回复）不写缓存，但 usage 仍然要返回给调用日志。
+    `content` 允许传入解包后的正文（分段模型），缓存与解析都以它为准。
+    """
+    if resp.status_code != 200 or not model:
+        return None
+    # 成功打到上游：记一次模型用量
+    quota_store.consume(api_key, model)
+    payload = resp.content if content is None else content
+    try:
+        text, finish, usage = cache_store.extract_reply(payload)
+    except Exception:
+        return None
+    if text:
+        try:
+            cache_store.save(
+                api_key,
+                _cache_model_name(model),
+                text,
+                finish_reason=finish,
+                usage=usage,
+                request_hash=cache_store.request_hash(body),
+                is_stream=is_stream,
+            )
+            _stats["cache_saved"] += 1
+        except Exception:
+            pass
+    return usage
+
+
+# ------------------------------------------------------------------ 保活实现
+
+
+async def _newline_keepalive(
+    task: "asyncio.Task[httpx.Response]", api_key: str, model: str, body: bytes,
+    kid: str = "", kname: str = "", t0: float = 0.0, *, segmented: bool = False,
+):
+    """上游慢时用换行撑住连接，最后一次性补上完整 JSON，并顺手存缓存与日志。"""
+    resp: httpx.Response | None = None
+    usage: dict[str, int] | None = None
+    fail = 0
+    fail_msg = ""
+    cancelled = False
+    try:
+        yield b"\n"
+        while True:
+            try:
+                resp = await asyncio.wait_for(asyncio.shield(task), INTERVAL)
+                break
+            except asyncio.TimeoutError:
+                _stats["ping_sent"] += 1
+                yield b"\n"
+        out = resp.content
+        usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out)
+        if resp.status_code >= 400:
+            # 慢路径同样把上游错误对齐 aistudio-api 口径后再回给下游
+            localized = _localize_error(out, resp.status_code)
+            if localized is not None:
+                out = localized
+        yield out
+    except asyncio.CancelledError:
+        cancelled = True
+        task.cancel()
+        raise
+    except Exception as exc:  # noqa: BLE001
+        fail = 502
+        fail_msg = f"网关连接上游失败，请稍后重试（{str(exc)[:100]}）"
+        payload = json.dumps(
+            {
+                "error": {
+                    "message": fail_msg,
+                    "type": "api_error",
+                    "code": 502,
+                }
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        yield b"\n" + payload
+    finally:
+        if not task.done():
+            task.cancel()
+        if model:
+            elapsed = ((time.time() - t0) * 1000) if t0 else 0.0
+            if cancelled:
+                status, err_type = 499, "client_closed"
+                err_msg = (
+                    f"下游客户端在 {elapsed/1000:.0f}s 时主动断开（换行保活期间，"
+                    f"上游尚未返回）。常见原因：客户端请求超时、用户手动停止。"
+                )
+            elif fail:
+                status, err_type, err_msg = fail, "api_error", fail_msg
+            elif resp is None:
+                status, err_type, err_msg = 502, "api_error", "上游在连接结束前没有返回任何数据"
+            else:
+                status = resp.status_code
+                err_type, err_msg = _error_fields(status, resp.content)
+            log_store.record(
+                key_id=kid, key_name=kname, model=model,
+                status=status,
+                duration_ms=elapsed,
+                is_cache=False, is_stream=False,
+                error_type=err_type,
+                error_message=err_msg,
+                usage=usage,
+            )
+
+
+async def _sse_with_ping(
+    method: str, url: str, headers: dict[str, str], body: bytes,
+    api_key: str, model: str,
+    kid: str = "", kname: str = "", t0: float = 0.0,
+    unwrapper: Any | None = None,
+):
+    """透传上游 SSE，等待期间插心跳；结束后把累计正文存进缓存。
+
+    传入 `unwrapper`（流式扛截断-模型）时，上游字节先经它解包成普通 content，
+    再发给下游并写进 `collected`，这样缓存与日志拿到的都是解包后的正文。
+    """
+    assert _client is not None
+    queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue()
+    collected = bytearray()
+    upstream_status = 0
+    upstream_raw = b""
+    http_error: tuple[int, str, str] | None = None
+    gateway_error = ""
+    outcome: dict[str, Any] | None = None
+    pending_done = b""
+
+    async def reader() -> None:
+        nonlocal upstream_status, upstream_raw
+        try:
+            async with _client.stream(method, url, headers=headers, content=body) as resp:
+                if resp.status_code >= 400:
+                    upstream_status = resp.status_code
+                    upstream_raw = await resp.aread()
+                    await queue.put(("err", upstream_raw))
+                    return
+                async for chunk in resp.aiter_bytes():
+                    if chunk:
+                        out = unwrapper.feed(chunk) if unwrapper else chunk
+                        if out:
+                            collected.extend(out)
+                            await queue.put(("data", out))
+                if unwrapper:
+                    tail = unwrapper.finish()
+                    if tail:
+                        collected.extend(tail)
+                        await queue.put(("data", tail))
+            await queue.put(("done", b""))
+        except Exception as exc:  # noqa: BLE001
+            await queue.put(("err", str(exc).encode("utf-8", "ignore")))
+
+    rt = asyncio.create_task(reader())
+    cancelled = False
+    try:
+        while True:
+            try:
+                kind, payload = await asyncio.wait_for(queue.get(), INTERVAL)
+            except asyncio.TimeoutError:
+                _stats["ping_sent"] += 1
+                yield b": ping\n\n"
+                continue
+            if kind == "done":
+                break
+            if kind == "err":
+                if upstream_status >= 400:
+                    http_error = _parse_upstream_error(upstream_raw, upstream_status)
+                    code, err_type, msg = http_error
+                else:
+                    code, err_type = 502, "api_error"
+                    msg = gateway_error = (
+                        f"网关连接上游失败，请稍后重试（{payload.decode('utf-8', 'ignore')[:200]}）"
+                    )
+                frame = json.dumps(
+                    {"error": {"message": msg, "type": err_type, "code": code}},
+                    ensure_ascii=False,
+                )
+                yield ("data: " + frame + "\n\n").encode("utf-8")
+                yield b"data: [DONE]\n\n"
+                break
+            # 把上游的 [DONE] 押后：万一是空流，补发的错误帧必须排在它前面才可见
+            if b"[DONE]" in payload:
+                pending_done = payload
+                continue
+            yield payload
+
+        # 流正常结束：HTTP 错误 / 网关错误 / 流内 error / 空流 / 正常
+        if http_error:
+            code, err_type, msg = http_error
+            outcome = {
+                "kind": "error", "status": code, "type": err_type, "msg": msg,
+                "text": "", "finish": None, "usage": None,
+            }
+        elif gateway_error:
+            outcome = {
+                "kind": "error", "status": 502, "type": "api_error", "msg": gateway_error,
+                "text": "", "finish": None, "usage": None,
+            }
+        else:
+            outcome = _stream_outcome(bytes(collected))
+            if outcome["kind"] == "empty" and not cancelled:
+                frame = json.dumps(
+                    {
+                        "error": {
+                            "message": "上游返回了空回复（没有正文也没有工具调用），请重试。",
+                            "type": "empty_response",
+                            "code": 502,
+                        }
+                    },
+                    ensure_ascii=False,
+                )
+                yield ("data: " + frame + "\n\n").encode("utf-8")
+        if pending_done:
+            yield pending_done
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except GeneratorExit:
+        cancelled = True
+        raise
+    finally:
+        rt.cancel()
+        if model:
+            elapsed = ((time.time() - t0) * 1000) if t0 else 0
+            if outcome is None:
+                if cancelled:
+                    outcome = {
+                        "kind": "cancelled", "status": 499, "type": "client_closed",
+                        "msg": (
+                            f"下游客户端在 {elapsed/1000:.0f}s 时主动断开（期间上游已返回 "
+                            f"{len(collected)} 字节）。常见原因：客户端请求超时、用户手动停止、"
+                            f"或提示词过大导致上游迟迟不吐字。"
+                        ),
+                        "text": "", "finish": None, "usage": None,
+                    }
+                else:
+                    outcome = _stream_outcome(bytes(collected))
+            log_store.record(
+                key_id=kid, key_name=kname, model=model,
+                status=outcome["status"],
+                duration_ms=elapsed,
+                is_cache=False, is_stream=True,
+                error_type=outcome["type"],
+                error_message=outcome["msg"],
+                usage=outcome.get("usage"),
+            )
+            # 只有确实拿到正文或工具调用才算成功计次；报错/空流/中途断开都不扣配额
+            if outcome["kind"] == "ok":
+                _record_model_success(model)
+                quota_store.consume(api_key, model)
+            elif outcome["kind"] in ("error", "empty"):
+                _record_model_error(model, int(outcome.get("status") or 502))
+            if outcome["kind"] == "ok":
+                if outcome["text"]:
+                    try:
+                        cache_store.save(
+                            api_key, _cache_model_name(model), outcome["text"],
+                            finish_reason=outcome["finish"],
+                            usage=outcome.get("usage"),
+                            request_hash=cache_store.request_hash(body),
+                            is_stream=True,
+                        )
+                        _stats["cache_saved"] += 1
+                    except Exception:
+                        pass
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host=os.getenv("GATEWAY_HOST", "127.0.0.1"),
+        port=int(os.getenv("GATEWAY_PORT", "3001")),
+        log_level=os.getenv("GATEWAY_LOG_LEVEL", "info"),
+        access_log=False,
+    )

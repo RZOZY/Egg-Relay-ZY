@@ -1,0 +1,32 @@
+# Secrets & local env
+.env
+.env.*
+!.env.example
+.admin_secret
+.admin_password
+*/.admin_secret
+*/.admin_password
+
+# Databases & runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+new-api-data/
+data/
+cache/
+cloudflared/*.json
+cloudflared/*.log
+cloudflared/current-url.txt
+
+# Python & Node build artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+*.spec
+*.log
+*.out
+*.err
