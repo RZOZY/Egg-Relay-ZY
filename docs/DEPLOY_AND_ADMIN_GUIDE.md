@@ -69,19 +69,17 @@ cd egg-relay
 
 Google AI Studio 鉴权依赖 `HttpOnly` 关键 Cookie（如 `__Secure-1PSID`、`__Secure-1PSIDTS`、`LSID` 等），普通网页控制台 JS 无法直接读取，推荐优先使用仓库自带的 Edge 扩展自动获取：
 
-1. **方式一：Edge 扩展一键获取 + 后台自动保活（推荐）**
+1. **方式一：Edge 扩展全自动导入 + 后台自动保活（推荐）**
    - **安装扩展**：
      1. 打开 Microsoft Edge 浏览器，地址栏输入 `edge://extensions/` 并回车；
      2. 打开右上角/左侧的 **「开发人员模式」** 开关；
      3. 点击 **「加载解压缩的扩展」**，选择本仓库内的 `extension/edge-cookie-sync` 目录。
-   - **使用步骤**：
-     1. 先在 Edge 中打开并登录 `https://aistudio.google.com/`（支持同浏览器多账号 `u/0`、`u/1`、`u/2`...）；
-     2. 确保 `aistudio-api` 已运行：
-        - **本地反代模式**：保持默认网关地址 `http://127.0.0.1:8080`；
-        - **InstaBox 一体部署模式（`aistudio-api` 跑在 InstaBox 里）**：展开扩展面板里的 **「连接与自动保活设置」**，把 **「网关地址」** 改为 InstaBox 暴露出来的 `aistudio-api` 地址（例如 Tailscale IP `http://100.x.x.x:8080` 或绑定的 `https://...` 域名）并填好管理密码，点击「保存设置并测试连接」即可远程自动同步与后台保活；如果 `8080` 端口未对外暴露，也可以点扩展里的 **「复制 Cookie JSON」**，再到 `aistudio-api` 控制台「账号管理」手动粘贴导入。
-     3. 如果已在 Edge 登录过一次 `aistudio-api` 后台，扩展会自动读取后台凭据（也可在设置里手动填写或点「从控制台标签读取」）；
-     4. 点击 **「一键获取并导入全部账号」**，扩展会自动探测当前浏览器登录的所有 Google 账号、邮箱及订阅等级（Pro / Ultra / Free），直接导入或原地更新号池。
-   - **后台自动续期与自愈**：安装后扩展会每分钟只读巡检号池状态，当检测到短效 `__Secure-1PSIDTS` 过期、旋转 Cookie 变更或无 429 冷却时的 90 分钟预保活，会自动静默刷新或后台临时刷新页面并重新同步 Cookie，**无需人工反复复制粘贴**。
+   - **使用方式（全自动）**：
+     1. 先在 Edge 中打开并登录 `https://aistudio.google.com/`（支持同浏览器多账号 `u/0`、`u/1`、`u/2`...），并在 Edge 登录过一次 `aistudio-api` 后台（扩展会自动读取后台凭据）；
+     2. 扩展默认开启 **「全自动获取与保活同步」**：每分钟自动巡检号池，检测到号池为空、重新登录或 Cookie 变化时，会**自动探测当前浏览器所有 Google 账号（`u/0`、`u/1`...）及订阅等级并直接导入/更新**，无需手动复制粘贴；
+     3. 如果想**立即手动触发**，也可以点扩展图标里的 **「一键获取并导入全部账号」**；
+     4. **InstaBox 一体部署模式（`aistudio-api` 跑在 InstaBox 里）**：展开扩展面板里的 **「连接与自动保活设置」**，把 **「网关地址」** 从默认的 `http://127.0.0.1:8080` 改为 InstaBox 暴露出来的 `aistudio-api` 地址（例如 Tailscale IP `http://100.x.x.x:8080` 或绑定的 `https://...` 域名）并填好管理密码，保存后同样支持全自动同步与保活；若 `8080` 未对外暴露，可点 **「复制 Cookie JSON」** 到 `aistudio-api`「账号管理」粘贴导入。
+   - **后台自愈续期**：当短效 `__Secure-1PSIDTS` 过期或无 429 冷却触发 90 分钟预保活时，扩展会自动静默刷新或后台临时刷新页面并重新同步 Cookie，全程免人工干预。
 
 2. **方式二：手动导出 Cookie 导入（备用）**
    - 如果不使用 Edge 扩展，可安装支持导出 `HttpOnly` 的 Cookie 管理扩展（如 Cookie-Editor），在 `https://aistudio.google.com/` 页面导出完整 Cookie JSON（需确保包含 `HttpOnly` 字段及 `accounts.google.com` 域关键 Cookie）；
