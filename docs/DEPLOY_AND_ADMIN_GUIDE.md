@@ -76,9 +76,11 @@ Google AI Studio 鉴权依赖 `HttpOnly` 关键 Cookie（如 `__Secure-1PSID`、
      3. 点击 **「加载解压缩的扩展」**，选择本仓库内的 `extension/edge-cookie-sync` 目录。
    - **使用步骤**：
      1. 先在 Edge 中打开并登录 `https://aistudio.google.com/`（支持同浏览器多账号 `u/0`、`u/1`、`u/2`...）；
-     2. 确保本地反代 `aistudio-api` 已在 `http://127.0.0.1:8080` 运行（如果已在 Edge 登录过一次 `8080` 后台，扩展会自动读取后台凭据，也可在扩展弹窗内手动填写后台密码）；
-     3. 点击浏览器右上角 **AI Studio Proxy Cookie Sync** 扩展图标，点击 **「一键获取并导入全部账号」**；
-     4. 扩展会自动探测当前浏览器登录的所有 Google 账号、邮箱及订阅等级（Pro / Ultra / Free），直接导入或原地更新号池。
+     2. 确保 `aistudio-api` 已运行：
+        - **本地反代模式**：保持默认网关地址 `http://127.0.0.1:8080`；
+        - **InstaBox 一体部署模式（`aistudio-api` 跑在 InstaBox 里）**：展开扩展面板里的 **「连接与自动保活设置」**，把 **「网关地址」** 改为 InstaBox 暴露出来的 `aistudio-api` 地址（例如 Tailscale IP `http://100.x.x.x:8080` 或绑定的 `https://...` 域名）并填好管理密码，点击「保存设置并测试连接」即可远程自动同步与后台保活；如果 `8080` 端口未对外暴露，也可以点扩展里的 **「复制 Cookie JSON」**，再到 `aistudio-api` 控制台「账号管理」手动粘贴导入。
+     3. 如果已在 Edge 登录过一次 `aistudio-api` 后台，扩展会自动读取后台凭据（也可在设置里手动填写或点「从控制台标签读取」）；
+     4. 点击 **「一键获取并导入全部账号」**，扩展会自动探测当前浏览器登录的所有 Google 账号、邮箱及订阅等级（Pro / Ultra / Free），直接导入或原地更新号池。
    - **后台自动续期与自愈**：安装后扩展会每分钟只读巡检号池状态，当检测到短效 `__Secure-1PSIDTS` 过期、旋转 Cookie 变更或无 429 冷却时的 90 分钟预保活，会自动静默刷新或后台临时刷新页面并重新同步 Cookie，**无需人工反复复制粘贴**。
 
 2. **方式二：手动导出 Cookie 导入（备用）**
@@ -123,6 +125,10 @@ docker compose up -d --build
 | `GATEWAY_MODEL_COOLDOWN_SEC` | 触发熔断后的冷却禁用时长（秒） | `300` |
 
 ### 5. InstaBox 云端部署与自动保活（免买 VPS 方案）
+
+InstaBox 支持两种部署方式：
+- **方式 A（混合模式，推荐抗风控）**：`aistudio-api` 跑在本地电脑（住宅 IP），InstaBox 只跑 `gateway` + `cloudflared`，通过 Tailscale 互通。
+- **方式 B（纯 InstaBox 一体模式）**：把 `aistudio-api`、`gateway`（`GATEWAY_UPSTREAM=http://127.0.0.1:8080`）和 `cloudflared` 全放进 InstaBox `/data/relay/` 启动；此时 Cookie 仍可在本地 Edge 用 `extension/edge-cookie-sync` 扩展（将扩展「网关地址」指向 InstaBox 暴露的 `8080` 地址，或点「复制 Cookie JSON」粘贴进 `aistudio-api` 账号管理）一键导入。
 
 如果云端使用 **InstaBox**（免费容器实例），需要注意 InstaBox 有两条默认限制：
 1. **30 分钟无请求自动休眠**；
