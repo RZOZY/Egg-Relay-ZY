@@ -1,4 +1,4 @@
-# Sumo Relay 搭建与管理运维手册（给搭建人）
+# Egg Relay 搭建与管理运维手册（给搭建人）
 
 本手册面向自建与维护整套中转系统的管理员，涵盖 **本地反代（`aistudio-api`）+ 云端中转网关（`gateway`）+ 内网穿透（Tailscale）+ 公网入口（Cloudflare Tunnel）** 的完整搭建与日常管理流程。
 
@@ -13,7 +13,7 @@
 Cloudflare Tunnel (cloudflared)
     │
     ▼  HTTP :3001
-Sumo Relay 独立网关 (gateway/gateway.py)
+Egg Relay 独立网关 (gateway/gateway.py)
   ├─ 密钥鉴权与管理 (token_store.py -> cache/tokens.json)
   ├─ 模型次数配额 (quota_store.py -> cache/quotas.json)
   ├─ 响应缓存与 -缓存 重放 (cache_store.py -> cache/responses.json)
