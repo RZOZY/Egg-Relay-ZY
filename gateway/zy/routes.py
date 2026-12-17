@@ -15,7 +15,7 @@ import httpx
 from fastapi import APIRouter, File, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import backup_mgr, discord_auth, mihomo_mgr, vps_monitor, web_login
+from . import backup_mgr, discord_auth, local_login_script, mihomo_mgr, vps_monitor, web_login
 from .admin_zy_ui import ADMIN_ZY_HTML
 from .db import UNLIMITED, get_store
 from .portal_ui import PORTAL_HTML
@@ -588,6 +588,63 @@ def build_zy_router(
             return JSONResponse(r.json() if r.content else {"ok": r.status_code < 400}, status_code=r.status_code)
         except Exception as exc:
             return JSONResponse({"detail": f"上游操作失败: {exc}"}, status_code=502)
+
+    @router.get("/__zy/admin/accounts/local-login-bat")
+    async def admin_download_local_login_bat(request: Request, name_prefix: str = "Google") -> Response:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        tok_info = local_login_script.issue_sync_token(ttl_seconds=600, name_prefix=name_prefix)
+        proto = "https" if is_https_request(request) else request.url.scheme
+        host = request.headers.get("host") or request.url.netloc
+        gw_url = f"{proto}://{host}".rstrip("/")
+        bat_content = local_login_script.render_windows_bat(
+            gateway_url=gw_url,
+            sync_token=tok_info["token"],
+            name_prefix=name_prefix,
+        )
+        return Response(
+            content=bat_content.encode("ascii"),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": 'attachment; filename="egg-relay-local-login.bat"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @router.post("/__zy/admin/accounts/sync-by-token")
+    async def admin_sync_accounts_by_token(request: Request) -> Any:
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"detail": "无效的 JSON 请求"}, status_code=400)
+        sync_token = str((body or {}).get("sync_token") or "").strip()
+        cookies_raw = str((body or {}).get("cookies") or "").strip()
+        tok_info = local_login_script.consume_sync_token(sync_token, burn=False)
+        if tok_info is None:
+            return JSONResponse(
+                {"detail": "同步令牌无效或已过期（有效期 10 分钟），请回到后台重新下载一次脚本。"},
+                status_code=401,
+            )
+        if not cookies_raw:
+            return JSONResponse({"detail": "缺少 Cookie 数据"}, status_code=400)
+        name_prefix = str((body or {}).get("name_prefix") or tok_info.get("name_prefix") or "Google").strip()
+        try:
+            r = await client.post(
+                f"{get_upstream_url().rstrip('/')}/api/accounts/probe-import",
+                headers=_up_headers(),
+                json={"cookies": cookies_raw, "name_prefix": name_prefix},
+                timeout=40.0,
+            )
+            data = r.json() if r.content else {}
+            if r.status_code == 200:
+                local_login_script.consume_sync_token(sync_token, burn=True)
+            return JSONResponse(data, status_code=r.status_code)
+        except Exception as exc:
+            return JSONResponse({"detail": f"上游导入探测失败: {exc}"}, status_code=502)
 
     @router.get("/__zy/admin/extension/download")
     async def admin_download_extension(request: Request) -> Response:

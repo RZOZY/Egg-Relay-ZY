@@ -148,3 +148,19 @@ proxies:
     migrated_store = zy_db.ZyStore(new_data / "gateway" / "egg_relay.db")
     assert migrated_store.get_key_by_value(key_row["key_value"]) is not None
     assert migrated_store.get_discord_user("555111") is not None
+
+
+def test_local_login_sync_token_and_bat_generation() -> None:
+    from gateway.zy import local_login_script
+
+    tok = local_login_script.issue_sync_token(ttl_seconds=600, name_prefix="MyPro")
+    assert tok["token"].startswith("zysync_")
+    bat = local_login_script.render_windows_bat(
+        gateway_url="http://127.0.0.1:3001",
+        sync_token=tok["token"],
+        name_prefix="MyPro",
+    )
+    assert "-EncodedCommand" in bat
+    assert local_login_script.consume_sync_token(tok["token"], burn=False) is not None
+    assert local_login_script.consume_sync_token(tok["token"], burn=True) is not None
+    assert local_login_script.consume_sync_token(tok["token"], burn=True) is None

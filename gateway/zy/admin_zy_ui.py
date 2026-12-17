@@ -191,35 +191,35 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     <div class="page-head">
       <h2>
         🤖 Google 账号池
-        <span class="tip" tabindex="0" data-tip="推荐直接点「官方 AI Studio 网页直登抓号」：在后台弹出真实的官方 Google 登录界面，登完自动抓取全部 HttpOnly Cookie 并识别 Pro/Ultra 档位入库，完成后自动关闭浏览器不占内存。">?</span>
+        <span class="tip" tabindex="0" data-tip="最推荐「本地官登一键抓号」：在你自己电脑上弹开正版 Chrome/Edge 官方 AI Studio 登录页，0 延迟、原生支持 YubiKey/Passkey、零异地登录风控；登完自动提取全部 HttpOnly Cookie 加密推送到 Altare 并自动识别 Pro/Ultra 档位！">?</span>
       </h2>
       <div class="row-flex">
-        <button class="btn btn-amber" onclick="openWebLogin()">🌐 官方 AI Studio 网页直登抓号</button>
+        <a class="btn btn-amber" href="/__zy/admin/accounts/local-login-bat" onclick="toast('已生成 10 分钟一次性安全登录脚本，双击运行即可！')">💻 本地官登一键抓号 (.bat)</a>
         <button class="btn btn-ghost" onclick="openModal('modalImportAcc')">📋 粘贴 Cookie</button>
         <button class="btn btn-ghost" onclick="loadAccountsTab()">刷新</button>
       </div>
     </div>
 
     <div class="hero-actions">
-      <div class="hero-tile" style="border-color: rgba(245,158,11,0.38);">
+      <div class="hero-tile" style="border-color: rgba(245,158,11,0.42);">
         <strong>
-          🌐 方式一：官方 AI Studio 网页直登（最省事，类 GGGateway）
-          <span class="tip" tabindex="0" data-tip="点击后在服务器按需拉起正版 Google Chrome（自动走你的 500G Mihomo 纯净节点）并将画面实时投射到当前窗口。登录完成自动抓取全部 HttpOnly 凭据入库并释放内存。">?</span>
+          💻 方式一：本地官方 AI Studio 登录自动抓号（强烈推荐）
+          <span class="tip" tabindex="0" data-tip="在你本机正版 Chrome/Edge 中直接登录 Google AI Studio（支持 YubiKey/Passkey/无异地风控/0延迟），无需装插件、无需 F12 抠 Cookie。脚本内置 10 分钟一次性安全令牌，登完自动推送至 VPS 入库。">?</span>
         </strong>
         <div class="row-flex">
-          <button class="btn btn-amber btn-sm" onclick="openWebLogin(true)">🚀 走 500G 代理打开官方登录</button>
-          <button class="btn btn-ghost btn-sm" onclick="openWebLogin(false)">直连打开</button>
+          <a class="btn btn-amber btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="toast('下载完成，双击 egg-relay-local-login.bat 登录即可！')">⬇️ 一键下载本地官登器 (.bat)</a>
+          <button class="btn btn-ghost btn-sm" onclick="openModal('modalLocalGuide')">使用说明</button>
         </div>
       </div>
       <div class="hero-tile">
         <strong>
-          🧩 备用方式：插件同步 / 手动粘贴 Cookie
-          <span class="tip" tabindex="0" data-tip="若某个严格账号在远端遇到额外验证，可用内置浏览器插件在自己电脑一键提取，或直接粘贴 Cookie JSON 探测多号。">?</span>
+          🧩 备用方式：插件 / 粘贴 Cookie / 远程应急
+          <span class="tip" tabindex="0" data-tip="平时用方式一最稳最快。若在无电脑的手机上应急，可点「远程登录」；或使用浏览器插件/手动粘贴 Cookie JSON。">?</span>
         </strong>
         <div class="row-flex">
-          <a class="btn btn-ghost btn-sm" href="/__zy/admin/extension/download">⬇️ 插件 (.zip)</a>
-          <button class="btn btn-ghost btn-sm" onclick="openModal('modalExtGuide')">插件指南</button>
+          <a class="btn btn-ghost btn-sm" href="/__zy/admin/extension/download">⬇️ 浏览器插件</a>
           <button class="btn btn-ghost btn-sm" onclick="openModal('modalImportAcc')">粘贴 Cookie</button>
+          <button class="btn btn-ghost btn-sm" onclick="openWebLogin(true)">远程应急登录</button>
         </div>
       </div>
     </div>
@@ -490,6 +490,20 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     <div style="background:#000; border:1px solid var(--border); border-radius:10px; overflow:hidden; position:relative; text-align:center;">
       <canvas id="wlCanvas" width="1100" height="720" tabindex="0"
         style="width:100%; max-height:70vh; aspect-ratio:1100/720; display:block; cursor:pointer; outline:none;"></canvas>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalLocalGuide" onclick="if(event.target===this)closeModal('modalLocalGuide')">
+  <div class="modal">
+    <h3><span>💻 本地官方 AI Studio 登录同步（超简单 2 步）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalLocalGuide')">✕</button></h3>
+    <ol style="padding-left:18px; line-height:1.85;">
+      <li>点击 <b>「⬇️ 一键下载本地官登器 (.bat)」</b> 并<b>双击运行</b>（无需装 Python 或插件，使用 Windows 原生功能）。</li>
+      <li>电脑会自动弹开你本机的正版 Chrome / Edge 并打开官方 <code>aistudio.google.com</code>，用你的 <b>YubiKey / Passkey / Google 账号</b>正常登录。</li>
+      <li>进入 AI Studio 主界面后，黑框会自动抓取全部 <code>HttpOnly</code> Cookie、识别 Pro/Ultra 档位并推送回 Altare，提示 🎉 成功后关闭窗口即可，<b>之后电脑关机照常 24h 运行</b>！</li>
+    </ol>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:12px;">
+      <a class="btn btn-amber btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="closeModal('modalLocalGuide');toast('已下载，双击运行即可！')">⬇️ 立即下载 (.bat)</a>
     </div>
   </div>
 </div>
