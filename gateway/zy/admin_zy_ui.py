@@ -632,6 +632,10 @@ function fmtTok(n) {
   if (n >= 1e3) return (n / 1e3).toFixed(0) + 'K';
   return String(n);
 }
+function escAttr(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+window._BUCKETS = [];
 
 function showTab(name, btn) {
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -730,7 +734,7 @@ async function loadKeysTab() {
         <td>${u.custom_rpm_limit ?? '默认'}</td>
         <td>${u.is_banned ? '<span class="badge b-err">已封禁</span>' : '<span class="badge b-ok">正常</span>'}</td>
         <td class="row-flex">
-          <button class="btn btn-ghost btn-sm" onclick="openEditUser('${u.discord_id}', ${JSON.stringify(u.global_name || u.username)})">调额度</button>
+          <button class="btn btn-ghost btn-sm" data-did="${escAttr(u.discord_id)}" data-uname="${escAttr(u.global_name || u.username)}" onclick="openEditUser(this.dataset.did, this.dataset.uname)">调额度</button>
           <button class="btn ${u.is_banned ? 'btn-green' : 'btn-red'} btn-sm" onclick="toggleBan('${u.discord_id}', ${!u.is_banned})">${u.is_banned ? '解封' : '封禁'}</button>
         </td>
       </tr>`;
@@ -838,12 +842,13 @@ async function toggleBan(did, ban) {
 async function loadModelsTab() {
   try {
     const d = await api('/__zy/admin/tier-reference');
-    document.getElementById('bucketsGrid').innerHTML = (d.buckets || []).map(b => `
+    window._BUCKETS = d.buckets || [];
+    document.getElementById('bucketsGrid').innerHTML = window._BUCKETS.map((b, idx) => `
       <div class="kpi">
-        <div class="lbl">${b.display_name} <span class="tip" tabindex="0" data-tip="匹配关键词：${(b.match_patterns || []).join(', ')}">?</span></div>
+        <div class="lbl">${b.display_name} <span class="tip" tabindex="0" data-tip="匹配关键词：${escAttr((b.match_patterns || []).join(', '))}">?</span></div>
         <div class="val" style="display:flex;justify-content:space-between;align-items:center;">
           <span>${b.default_daily_limit < 0 ? '不限' : b.default_daily_limit + ' 次/天'}</span>
-          <button class="btn btn-ghost btn-sm" onclick='editBucket(${JSON.stringify(b)})'>改额度</button>
+          <button class="btn btn-ghost btn-sm" onclick="editBucket(window._BUCKETS[${idx}])">改额度</button>
         </div>
       </div>
     `).join('');
@@ -895,7 +900,7 @@ async function loadMihomoTab() {
       <td><b>${n.name}</b> ${n.selected ? '<span class="badge b-ok">使用中</span>' : ''}</td>
       <td>${n.type}</td>
       <td>${n.delay_ms > 0 ? n.delay_ms + ' ms' : (n.delay_ms < 0 ? '超时' : '--')}</td>
-      <td><button class="btn btn-ghost btn-sm" onclick="selectNode(${JSON.stringify(n.name)})">切换</button></td>
+      <td><button class="btn btn-ghost btn-sm" data-node="${escAttr(n.name)}" onclick="selectNode(this.dataset.node)">切换</button></td>
     </tr>`).join('');
     document.getElementById('mihomoNodesTable').innerHTML =
       '<thead><tr><th>节点</th><th>类型</th><th>Google 延迟</th><th>操作</th></tr></thead><tbody>' +
