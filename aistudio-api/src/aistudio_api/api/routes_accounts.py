@@ -907,14 +907,15 @@ async def import_bundle(
             if isinstance(item, dict) and item.get("cookies"):
                 items_to_import.append(item)
     elif req.file_path:
-        from aistudio_api.config import resolve_data_dir, settings
+        from aistudio_api.config import resolve_data_dir
 
+        data_root = resolve_data_dir().resolve()
         fpath = Path(req.file_path).expanduser().resolve()
-        data_root = resolve_data_dir()
-        if not settings.auth_enabled and not fpath.is_relative_to(data_root):
+        # 无论是否开启管理密码，都只允许读取数据目录内部的本地文件，防止任意路径读取。
+        if not fpath.is_relative_to(data_root):
             raise HTTPException(
                 status_code=403,
-                detail="未开启管理密码时仅允许读取数据目录内的 Bundle 文件，请直接粘贴 JSON 内容或启用 AISTUDIO_WEB_PASSWORD",
+                detail="仅允许读取数据目录内的 Bundle 文件，禁止访问数据目录外的路径",
             )
         if not fpath.is_file():
             raise HTTPException(status_code=404, detail=f"文件不存在: {fpath}")

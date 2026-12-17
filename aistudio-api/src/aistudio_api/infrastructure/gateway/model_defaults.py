@@ -807,6 +807,7 @@ def update_configured_logging_settings(
     atomic_write_text(
         resolved_path,
         yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+        mode=0o600,
     )
     invalidate_config_cache()
     return logging_dict

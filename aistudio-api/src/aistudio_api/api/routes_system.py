@@ -722,7 +722,7 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
             raise HTTPException(400, detail=f"配置校验失败: {e}") from e
     config_yaml_path = _resolve_config_path(None)
     try:
-        atomic_write_text(config_yaml_path, req.yaml_content)
+        atomic_write_text(config_yaml_path, req.yaml_content, mode=0o600)
         invalidate_config_cache()
 
         if isinstance(parsed, dict):
@@ -908,6 +908,7 @@ async def create_api_key(req: CreateApiKeyRequest) -> ApiKeyItemModel:
     atomic_write_text(
         config_path,
         yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+        mode=0o600,
     )
     invalidate_config_cache()
 
@@ -949,6 +950,7 @@ def _delete_api_key_value(key_value: str) -> dict[str, bool]:
     atomic_write_text(
         config_path,
         yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+        mode=0o600,
     )
     invalidate_config_cache()
 
@@ -994,6 +996,7 @@ def _rename_api_key_value(key_value: str, raw_name: str) -> ApiKeyItemModel:
     atomic_write_text(
         config_path,
         yaml.dump(parsed, allow_unicode=True, sort_keys=False),
+        mode=0o600,
     )
     invalidate_config_cache()
     logger.info("更新 API Key 备注: 前缀=%s, 备注=%s", key_value[:8] + "...", new_name)

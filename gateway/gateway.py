@@ -93,7 +93,6 @@ def _upstream_admin_token() -> str:
         os.getenv("GATEWAY_UPSTREAM_ADMIN_PASSWORD")
         or os.getenv("AISTUDIO_WEB_PASSWORD")
         or UPSTREAM_ADMIN_PASSWORD
-        or UPSTREAM_API_KEY
         or ""
     ).strip()
 
@@ -977,23 +976,61 @@ _LOGIN_MAX_FAILS = 5
 _LOGIN_WINDOW = 300.0
 
 
+_LOCAL_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+_TRUSTED_PROXY_NETS: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+for _raw_cidr in (os.getenv("GATEWAY_TRUSTED_PROXIES") or "").split(","):
+    _item = _raw_cidr.strip()
+    if not _item:
+        continue
+    try:
+        _TRUSTED_PROXY_NETS.append(ipaddress.ip_network(_item, strict=False))
+    except ValueError:
+        pass
+
+
+def _write_private_text(path: Path, content: str) -> None:
+    """以尽可能收敛的权限（POSIX 0o600）原子写入敏感文本文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
 def _is_trusted_proxy_peer(peer_host: str) -> bool:
     clean = (peer_host or "").strip().strip("[]")
     if not clean:
         return False
     try:
         addr = ipaddress.ip_address(clean)
-        return addr.is_loopback or addr.is_private or addr.is_link_local
+        if any(addr in net for net in _LOCAL_PROXY_NETS):
+            return True
+        return any(addr in net for net in _TRUSTED_PROXY_NETS)
     except ValueError:
         return False
 
 
 def _client_ip(request: Request) -> str:
-    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
-    if cf_ip:
-        return cf_ip
     peer = request.client.host if request.client else ""
     if _is_trusted_proxy_peer(peer):
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf_ip:
+            return cf_ip
         real_ip = (request.headers.get("x-real-ip") or "").strip()
         if real_ip:
             return real_ip
@@ -1003,6 +1040,19 @@ def _client_ip(request: Request) -> str:
             if first:
                 return first
     return peer or "unknown"
+
+
+def _is_https_request(request: Request) -> bool:
+    if (request.url.scheme or "").lower() == "https":
+        return True
+    peer = request.client.host if request.client else ""
+    if not _is_trusted_proxy_peer(peer):
+        return False
+    xfp = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    if xfp == "https":
+        return True
+    cf_vis = (request.headers.get("cf-visitor") or "").replace(" ", "").lower()
+    return '"scheme":"https"' in cf_vis
 
 
 def _login_blocked(ip: str) -> int:
@@ -1105,9 +1155,8 @@ def _admin_password() -> str:
         pass
     gen = secrets.token_urlsafe(12)
     try:
-        pw_file.parent.mkdir(parents=True, exist_ok=True)
-        pw_file.write_text(gen, encoding="utf-8")
-        print(f"[gateway] generated initial admin password in {pw_file}: {gen}", flush=True)
+        _write_private_text(pw_file, gen)
+        print(f"[gateway] generated initial admin password in {pw_file}", flush=True)
     except Exception:
         pass
     return gen
@@ -1127,9 +1176,8 @@ def _admin_portal_token() -> str:
         pass
     gen = secrets.token_hex(8)
     try:
-        tok_file.parent.mkdir(parents=True, exist_ok=True)
-        tok_file.write_text(gen, encoding="utf-8")
-        print(f"[gateway] generated private admin portal path: /portal-{gen}", flush=True)
+        _write_private_text(tok_file, gen)
+        print(f"[gateway] generated private admin portal token in {tok_file}", flush=True)
     except Exception:
         pass
     return gen
@@ -1172,7 +1220,7 @@ async def gateway_login(request: Request) -> Response:
 
     _login_success(rate_key)
     resp = JSONResponse({"success": True, "uid": 1})
-    _issue_admin_cookie(resp, uid=1)
+    _issue_admin_cookie(resp, uid=1, secure=_is_https_request(request))
     return resp
 
 
@@ -1180,14 +1228,19 @@ async def gateway_login(request: Request) -> Response:
 async def gateway_logout(request: Request) -> Response:
     if not _is_admin_entry(request):
         return JSONResponse({"error": "not found"}, status_code=404)
+    csrf_deny = _check_admin_csrf(request)
+    if csrf_deny is not None:
+        return csrf_deny
     raw = request.headers.get("cookie") or ""
     for part in raw.split(";"):
         if "=" in part:
             k, v = part.split("=", 1)
             if k.strip() == _ADMIN_COOKIE:
                 _ADMIN_SESSIONS.pop(v.strip(), None)
+    secure = _is_https_request(request)
     resp = JSONResponse({"success": True})
-    resp.delete_cookie(_ADMIN_COOKIE, path="/")
+    resp.delete_cookie(_ADMIN_COOKIE, path="/", secure=secure, httponly=True, samesite="lax")
+    resp.delete_cookie(_ADMIN_CSRF_COOKIE, path="/", secure=secure, httponly=False, samesite="lax")
     return resp
 
 
@@ -1328,6 +1381,7 @@ load();
 
 _ADMIN_SESSIONS: dict[str, float] = {}
 _ADMIN_COOKIE = "gw_admin"
+_ADMIN_CSRF_COOKIE = "gw_csrf"
 _ADMIN_TTL = 7 * 86400
 _EPHEMERAL_SECRET = secrets.token_bytes(32)
 
@@ -1342,15 +1396,8 @@ def _admin_secret() -> bytes:
             raw = sec_file.read_text(encoding="utf-8").strip()
             if raw:
                 return raw.encode("utf-8")
-        sec_file.parent.mkdir(parents=True, exist_ok=True)
         raw = secrets.token_hex(32)
-        tmp = sec_file.with_name(f".admin_secret.{os.getpid()}.tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, raw.encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(tmp, sec_file)
+        _write_private_text(sec_file, raw)
         return raw.encode("utf-8")
     except Exception:
         return _EPHEMERAL_SECRET
@@ -1362,12 +1409,45 @@ def _sign_admin_token(exp: int, uid: int = 1) -> str:
     return f"{payload}.{sig}"
 
 
-def _issue_admin_cookie(resp: Response, uid: int = 1) -> None:
+def _csrf_token_for(admin_token: str) -> str:
+    return hmac.new(
+        _admin_secret(),
+        f"csrf:{admin_token}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+
+
+def _extract_cookie(request: Request, name: str) -> str:
+    raw = request.headers.get("cookie") or ""
+    for part in raw.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() == name:
+                return v.strip()
+    return ""
+
+
+def _issue_admin_cookie(resp: Response, uid: int = 1, *, secure: bool = False) -> None:
     exp = int(time.time() + _ADMIN_TTL)
     token = _sign_admin_token(exp, uid=uid)
     _ADMIN_SESSIONS[token] = float(exp)
     resp.set_cookie(
-        _ADMIN_COOKIE, token, max_age=_ADMIN_TTL, httponly=True, samesite="lax", path="/"
+        _ADMIN_COOKIE,
+        token,
+        max_age=_ADMIN_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=secure,
+        path="/",
+    )
+    resp.set_cookie(
+        _ADMIN_CSRF_COOKIE,
+        _csrf_token_for(token),
+        max_age=_ADMIN_TTL,
+        httponly=False,
+        samesite="lax",
+        secure=secure,
+        path="/",
     )
 
 
@@ -1436,10 +1516,9 @@ async def slug_admin_page(request: Request) -> Response:
 
 @app.get("/__gateway/slug")
 async def slug_get(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     try:
         cur = SLUG_FILE.read_text(encoding="utf-8").strip()
     except Exception:
@@ -1461,10 +1540,9 @@ async def slug_get(request: Request) -> Response:
 
 @app.post("/__gateway/slug")
 async def slug_set(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     try:
         body = await request.json()
     except Exception:
@@ -1708,10 +1786,9 @@ def _rotate_quick_tunnel(delay_stop: float = 0.0) -> tuple[str, str]:
 
 @app.get("/__gateway/quick-url")
 async def quick_url_get(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     url = _read_quick_url()
     return JSONResponse(
         {"success": True, "url": url, "api_url": f"{url}/v1" if url else ""}
@@ -1720,10 +1797,9 @@ async def quick_url_get(request: Request) -> Response:
 
 @app.post("/__gateway/quick-url/rotate")
 async def quick_url_rotate(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     from_quick = _host_of(request).endswith(".trycloudflare.com")
     url, err = await asyncio.to_thread(_rotate_quick_tunnel, 5.0 if from_quick else 0.0)
     if not url:
@@ -1902,10 +1978,9 @@ def _dedup_models(known: list[str]) -> list[str]:
 
 @app.get("/__gateway/quota/model-defaults")
 async def quota_model_defaults_get(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     cfg = quota_store.get_model_defaults()
     rows = []
     for m in await _fetch_known_models():
@@ -1928,10 +2003,9 @@ async def quota_model_defaults_get(request: Request) -> Response:
 
 @app.post("/__gateway/quota/model-defaults")
 async def quota_model_defaults_set(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     try:
         body = await request.json()
     except Exception:
@@ -1975,10 +2049,9 @@ async def quota_model_defaults_set(request: Request) -> Response:
 
 @app.get("/__gateway/quota/keys")
 async def quota_keys(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     keys = quota_store.list_all_keys()
     idx, db_ok = _load_token_index()
     if db_ok:
@@ -2009,10 +2082,9 @@ async def quota_keys(request: Request) -> Response:
 
 @app.get("/__gateway/quota")
 async def quota_get(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     key = (request.query_params.get("key") or "").strip()
     if not key:
         return JSONResponse({"success": False, "message": "缺少 key"}, status_code=400)
@@ -2023,10 +2095,9 @@ async def quota_get(request: Request) -> Response:
 
 @app.post("/__gateway/quota/default")
 async def quota_set_default(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     try:
         body = await request.json()
     except Exception:
@@ -2045,10 +2116,9 @@ async def quota_set_default(request: Request) -> Response:
 
 @app.post("/__gateway/quota/model")
 async def quota_set_model(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     try:
         body = await request.json()
     except Exception:
@@ -2074,10 +2144,9 @@ async def quota_set_model(request: Request) -> Response:
 
 @app.post("/__gateway/quota/reset")
 async def quota_reset(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     try:
         body = await request.json()
     except Exception:
@@ -2613,10 +2682,9 @@ async def logs_page(request: Request) -> Response:
 
 @app.get("/__gateway/logs")
 async def logs_api(request: Request) -> Response:
-    if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
-    if not _admin_cookie_ok(request):
-        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
     kid = (request.query_params.get("key_id") or "").strip() or None
     model = (request.query_params.get("model") or "").strip() or None
     only_err = (request.query_params.get("only_error") or "").strip() in ("1", "true", "yes")
@@ -2665,14 +2733,57 @@ async def native_admin_page(request: Request) -> Response:
     return HTMLResponse(admin_ui.ADMIN_HTML, headers={"Cache-Control": "no-store"})
 
 
+def _check_admin_csrf(request: Request) -> Response | None:
+    if request.method.upper() in ("GET", "HEAD", "OPTIONS"):
+        return None
+    sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_site and sec_site not in ("same-origin", "none"):
+        return JSONResponse({"success": False, "message": "拒绝跨站写操作"}, status_code=403)
+    host_hdr = (request.headers.get("host") or "").strip().lower()
+    expected_scheme = "https" if _is_https_request(request) else (request.url.scheme or "http").lower()
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return JSONResponse({"success": False, "message": "无效请求来源"}, status_code=403)
+        try:
+            po = urlsplit(origin)
+        except Exception:
+            return JSONResponse({"success": False, "message": "无效请求来源"}, status_code=403)
+        if po.netloc.lower() != host_hdr or (po.scheme and po.scheme.lower() != expected_scheme):
+            return JSONResponse({"success": False, "message": "拒绝跨源请求"}, status_code=403)
+    else:
+        referer = (request.headers.get("referer") or "").strip()
+        if referer:
+            try:
+                pr = urlsplit(referer)
+            except Exception:
+                return JSONResponse({"success": False, "message": "无效请求来源"}, status_code=403)
+            if pr.netloc.lower() != host_hdr:
+                return JSONResponse({"success": False, "message": "拒绝跨源请求"}, status_code=403)
+    csrf_cookie = _extract_cookie(request, _ADMIN_CSRF_COOKIE)
+    if csrf_cookie:
+        csrf_hdr = (request.headers.get("x-csrf-token") or "").strip()
+        if not csrf_hdr or not hmac.compare_digest(csrf_hdr, csrf_cookie):
+            return JSONResponse({"success": False, "message": "CSRF 校验失败，请刷新页面重试"}, status_code=403)
+    return None
+
+
 def _require_admin_api(request: Request) -> Response | None:
     if not _is_admin_entry(request):
         return JSONResponse({"error": "not found"}, status_code=404)
-    if not _is_public(request) and _host_of(request) in ("127.0.0.1", "localhost", "::1"):
-        return None
     if not _admin_cookie_ok(request):
         return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    csrf_deny = _check_admin_csrf(request)
+    if csrf_deny is not None:
+        return csrf_deny
     return None
+
+
+@app.get("/health")
+@app.get("/healthz")
+async def gateway_liveness() -> dict[str, bool]:
+    """轻量存活探针，不含任何敏感配置或统计。"""
+    return {"ok": True}
 
 
 @app.get("/__gateway/health")
@@ -3304,7 +3415,19 @@ def _rewrite_upstream_html(raw: bytes) -> bytes:
     except UnicodeDecodeError:
         return raw
     if "__AISTUDIO_BASE__" not in text:
-        inject = "<script>window.__AISTUDIO_BASE__='/upstream';</script>"
+        inject = (
+            "<script>window.__AISTUDIO_BASE__='/upstream';"
+            "(function(){if(window.__EGG_CSRF_HOOK__)return;window.__EGG_CSRF_HOOK__=1;"
+            "var of=window.fetch;if(!of)return;"
+            "window.fetch=function(input,init){init=init||{};"
+            "var m=String((init.method)||(input&&input.method)||'GET').toUpperCase();"
+            "if(m!=='GET'&&m!=='HEAD'&&m!=='OPTIONS'){"
+            "var cm=document.cookie.match(/(?:^|; )gw_csrf=([^;]*)/);"
+            "if(cm){var h=new Headers(init.headers||(input&&input.headers)||undefined);"
+            "if(!h.has('X-CSRF-Token'))h.set('X-CSRF-Token',decodeURIComponent(cm[1]));"
+            "init=Object.assign({},init,{headers:h});}}"
+            "return of.call(this,input,init);};})();</script>"
+        )
         if "<head>" in text:
             text = text.replace("<head>", f"<head>\n    {inject}", 1)
         else:
@@ -3323,6 +3446,9 @@ async def _handle_upstream_console(request: Request, subpath: str) -> Response:
         if request.method in ("GET", "HEAD") and "text/html" in accept:
             return RedirectResponse(url="/login", status_code=302)
         return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+    csrf_deny = _check_admin_csrf(request)
+    if csrf_deny is not None:
+        return csrf_deny
 
     assert _client is not None
     clean_sub = subpath.lstrip("/")
@@ -3440,12 +3566,6 @@ async def proxy(request: Request, path: str) -> Response:
     normalized = path.rstrip("/")
     is_chat = normalized.endswith("v1/chat/completions")
 
-    # ---------- /api/* 后台代理：服务端注入已验签的管理员 uid，不信任客户端 gw_uid ----------
-    if normalized.startswith("api/") and _is_admin_entry(request):
-        ok, signed_uid = _parse_admin_cookie(request)
-        if ok and signed_uid is not None:
-            headers["New-Api-User"] = str(signed_uid)
-
     # ---------- 朋友子域名：校验当天 slug + 只放行 /v1 ----------
     host = _host_of(request)
     slug = _slug_of(host)
@@ -3461,14 +3581,10 @@ async def proxy(request: Request, path: str) -> Response:
     if reject is not None:
         return reject
 
-    # ---------- 管理后台入口隔离：非 /v1 与管理接口一律不透传上游，防止串入上游 Web UI ----------
-    if _is_admin_entry(request) and not (
-        normalized.startswith("v1/")
-        or normalized == "v1"
-        or normalized.startswith("__gateway/")
-        or normalized.startswith("api/")
-    ):
-        if method in ("GET", "HEAD"):
+    # ---------- 严格屏蔽未授权 /api/*、/config、/api-keys 等内部路径 ----------
+    is_v1_route = normalized == "v1" or normalized.startswith("v1/") or is_chat
+    if not is_v1_route:
+        if _is_admin_entry(request) and method in ("GET", "HEAD") and normalized == "":
             if _admin_cookie_ok(request):
                 return RedirectResponse(url="/admin", status_code=302)
             return RedirectResponse(url="/login", status_code=302)

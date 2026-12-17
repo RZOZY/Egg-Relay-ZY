@@ -1150,11 +1150,12 @@ class TestDeletedKeysFiltered(unittest.TestCase):
         )
         self.assertEqual(ok.status_code, 200)
         self.assertTrue(ok.json()["success"])
+        csrf_hdr = {"host": "admin.example.com", "X-CSRF-Token": ok.cookies.get("gw_csrf") or ""}
 
         # 新建/列出/禁用/启用/删除密钥
         c_resp = client.post(
             "/api/token/",
-            headers={"host": "admin.example.com"},
+            headers=csrf_hdr,
             json={"name": "朋友甲"},
         )
         self.assertEqual(c_resp.status_code, 200)
@@ -1165,7 +1166,7 @@ class TestDeletedKeysFiltered(unittest.TestCase):
         # 禁用后校验失败
         t_resp = client.post(
             f"/api/token/{tok['id']}/toggle",
-            headers={"host": "admin.example.com"},
+            headers=csrf_hdr,
         )
         self.assertEqual(t_resp.status_code, 200)
         self.assertEqual(t_resp.json()["data"]["status"], 2)
@@ -1174,7 +1175,7 @@ class TestDeletedKeysFiltered(unittest.TestCase):
         # 删除
         d_resp = client.delete(
             f"/api/token/{tok['id']}",
-            headers={"host": "admin.example.com"},
+            headers=csrf_hdr,
         )
         self.assertEqual(d_resp.status_code, 200)
         self.assertEqual(len(gateway.token_store.list_all()), 0)
@@ -1673,11 +1674,11 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         )
         self.assertEqual(gateway._client_ip(req_local_proxy), "203.0.113.9")
 
-        req_public_spoof = SimpleNamespace(
-            headers={"x-forwarded-for": "203.0.113.9"},
+        req_public_cf_spoof = SimpleNamespace(
+            headers={"cf-connecting-ip": "1.2.3.4", "x-forwarded-for": "203.0.113.9"},
             client=SimpleNamespace(host="8.8.8.8"),
         )
-        self.assertEqual(gateway._client_ip(req_public_spoof), "8.8.8.8")
+        self.assertEqual(gateway._client_ip(req_public_cf_spoof), "8.8.8.8")
 
         orig_fails = dict(gateway._LOGIN_FAILS)
         orig_portal_env = os.environ.get("GATEWAY_ADMIN_PORTAL_TOKEN")
@@ -1688,7 +1689,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         gateway._LOGIN_FAILS.pop(f"{test_ip}:login", None)
         gateway._LOGIN_FAILS.pop(f"{test_ip}:portal", None)
         try:
-            c = TestClient(gateway.app, base_url=ADMIN_HOST)
+            c = TestClient(gateway.app, base_url=ADMIN_HOST, client=("127.0.0.1", 50000))
             for _ in range(gateway._LOGIN_MAX_FAILS):
                 bad = c.post(
                     "/__gateway/login",
@@ -1720,6 +1721,142 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
                 os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
             else:
                 os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = orig_portal_env
+
+    def test_security_h1_h2_m1_gateway_hardening(self):
+        orig_client = gateway._client
+        orig_suffix = gateway.DOMAIN_SUFFIX
+        orig_up_admin = gateway.UPSTREAM_ADMIN_PASSWORD
+        orig_up_key = gateway.UPSTREAM_API_KEY
+        upstream_calls: list[tuple[str, str]] = []
+
+        class _SpyClient:
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                upstream_calls.append((method, url))
+
+                class _Resp:
+                    status_code = 200
+                    headers = {"content-type": "application/json"}
+                    content = b"{}"
+
+                return _Resp()
+
+            async def get(self, url, headers=None, timeout=None):
+                return await self.request("GET", url, headers=headers, timeout=timeout)
+
+        gateway._client = _SpyClient()
+        gateway.UPSTREAM_API_KEY = "sk-only-inference"
+        gateway.UPSTREAM_ADMIN_PASSWORD = ""
+        try:
+            # 1. _upstream_admin_token 绝不回落复用 UPSTREAM_API_KEY
+            orig_env_up_pw = os.environ.pop("GATEWAY_UPSTREAM_ADMIN_PASSWORD", None)
+            orig_env_ai_pw = os.environ.pop("AISTUDIO_WEB_PASSWORD", None)
+            try:
+                self.assertEqual(gateway._upstream_admin_token(), "")
+            finally:
+                if orig_env_up_pw is not None:
+                    os.environ["GATEWAY_UPSTREAM_ADMIN_PASSWORD"] = orig_env_up_pw
+                if orig_env_ai_pw is not None:
+                    os.environ["AISTUDIO_WEB_PASSWORD"] = orig_env_ai_pw
+
+            # 2. H1: proxy() 对 /api/*、/config、/api-keys 等全部 fail-closed 返回 404，绝不透传上游
+            for base in ("http://127.0.0.1:3001", "https://admin.example.com", "https://3001-box.instabox.sh"):
+                c = TestClient(gateway.app, base_url=base)
+                self.assertEqual(c.get("/api/accounts").status_code, 404)
+                self.assertEqual(c.post("/api/accounts", json={}).status_code, 404)
+                self.assertEqual(c.get("/config").status_code, 404)
+                self.assertEqual(c.get("/api-keys").status_code, 404)
+
+            gateway.DOMAIN_SUFFIX = ".custom.dev"
+            ext = TestClient(gateway.app, base_url="https://unknown.other.org")
+            self.assertEqual(ext.get("/config", headers={"cf-connecting-ip": "1.2.3.4"}).status_code, 404)
+            self.assertEqual(ext.get("/api-keys", headers={"cf-connecting-ip": "1.2.3.4"}).status_code, 404)
+            self.assertEqual(ext.get("/api/accounts", headers={"cf-connecting-ip": "1.2.3.4"}).status_code, 404)
+            self.assertEqual(upstream_calls, [])
+
+            # 3. H2: /api/token/ 与 /__gateway/access-info 等管理接口在 127.0.0.1 Host 下无 Cookie 返回 401
+            local = TestClient(gateway.app, base_url="http://127.0.0.1:3001", client=("203.0.113.5", 50000))
+            self.assertEqual(local.get("/api/token/").status_code, 401)
+            self.assertEqual(local.post("/api/token/", json={"name": "hack"}).status_code, 401)
+            self.assertEqual(local.get("/__gateway/access-info").status_code, 401)
+            self.assertEqual(local.get("/__gateway/cache").status_code, 401)
+            # 轻量探活 /healthz 允许放行且无敏感信息
+            hz = local.get("/healthz")
+            self.assertEqual(hz.status_code, 200)
+            self.assertEqual(hz.json(), {"ok": True})
+
+            # 4. M1: 直连公网 IP 伪造 CF-Connecting-IP 不能绕过登录限流
+            gateway.DOMAIN_SUFFIX = ".example.com"
+            orig_fails = dict(gateway._LOGIN_FAILS)
+            gateway._LOGIN_FAILS.pop("198.51.100.77:login", None)
+            try:
+                pub = TestClient(gateway.app, base_url=ADMIN_HOST, client=("198.51.100.77", 50000))
+                for idx in range(gateway._LOGIN_MAX_FAILS):
+                    r_bad = pub.post(
+                        "/__gateway/login",
+                        headers={"cf-connecting-ip": f"10.0.0.{idx + 1}"},
+                        json={"password": "bad"},
+                    )
+                    self.assertEqual(r_bad.status_code, 401)
+                r_lock = pub.post(
+                    "/__gateway/login",
+                    headers={"cf-connecting-ip": "10.0.0.99"},
+                    json={"password": gateway._admin_password()},
+                )
+                self.assertEqual(r_lock.status_code, 429)
+            finally:
+                gateway._LOGIN_FAILS.clear()
+                gateway._LOGIN_FAILS.update(orig_fails)
+
+            # 5. M1: HTTPS 下签发 Secure Cookie（gw_admin + gw_csrf）及跨子域 CSRF 拦截
+            gateway.DOMAIN_SUFFIX = ".custom.dev"
+            adm = TestClient(gateway.app, base_url="https://admin.custom.dev", client=("127.0.0.1", 50000))
+            r_ok = adm.post("/__gateway/login", json={"password": gateway._admin_password()})
+            self.assertEqual(r_ok.status_code, 200)
+            set_cookies = r_ok.headers.get_list("set-cookie")
+            self.assertTrue(any("gw_admin=" in c and "Secure" in c and "HttpOnly" in c for c in set_cookies))
+            csrf_val = adm.cookies.get("gw_csrf")
+            self.assertTrue(csrf_val)
+
+            # 跨子域 / 跨站 POST 缺少 X-CSRF-Token 或带错 Origin / Sec-Fetch-Site 一律 403
+            self.assertEqual(
+                adm.post(
+                    "/api/token/",
+                    headers={"Origin": "https://friend.custom.dev", "Sec-Fetch-Site": "same-site"},
+                    json={"name": "csrf"},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                adm.post("/api/token/", json={"name": "missing-csrf"}).status_code,
+                403,
+            )
+            ok_tok = adm.post(
+                "/api/token/",
+                headers={
+                    "Origin": "https://admin.custom.dev",
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-CSRF-Token": csrf_val,
+                },
+                json={"name": "legit"},
+            )
+            self.assertEqual(ok_tok.status_code, 200)
+            tid = ok_tok.json()["data"]["id"]
+            self.assertEqual(
+                adm.delete(
+                    f"/api/token/{tid}",
+                    headers={
+                        "Origin": "https://admin.custom.dev",
+                        "Sec-Fetch-Site": "same-origin",
+                        "X-CSRF-Token": csrf_val,
+                    },
+                ).status_code,
+                200,
+            )
+        finally:
+            gateway._client = orig_client
+            gateway.DOMAIN_SUFFIX = orig_suffix
+            gateway.UPSTREAM_ADMIN_PASSWORD = orig_up_admin
+            gateway.UPSTREAM_API_KEY = orig_up_key
 
 
 if __name__ == "__main__":

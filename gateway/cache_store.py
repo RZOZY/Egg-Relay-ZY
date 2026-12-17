@@ -99,10 +99,16 @@ def _persist() -> None:
         path = storage_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(
-            json.dumps(_CACHE, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
+        raw = json.dumps(_CACHE, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, path)
     except Exception:
         pass

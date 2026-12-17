@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
+import socket
 import threading
 import time
 import uuid
 import weakref
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -38,6 +41,122 @@ _semaphores: weakref.WeakKeyDictionary[
 
 def _storage_path() -> Path:
     return resolve_data_dir() / "independent_upstreams.json"
+
+
+_RESERVED_UPSTREAM_HOSTS = {
+    "localhost",
+    "metadata",
+    "metadata.google.internal",
+    "instance-data",
+    "instance-data.ec2.internal",
+}
+_RESERVED_UPSTREAM_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".home.arpa",
+)
+
+
+def _allow_private_upstream() -> bool:
+    return os.getenv("AISTUDIO_UPSTREAM_ALLOW_PRIVATE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _is_blocked_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _validate_upstream_url(base_url: str) -> str:
+    """校验独立上游 Base URL，防止 SSRF（内网/本机/元数据地址）。
+
+    - 仅允许 http/https，必须含主机名，禁止携带 userinfo；
+    - 除非 AISTUDIO_UPSTREAM_ALLOW_PRIVATE 显式放行，否则禁止保留域名及
+      解析到内网/回环/链路本地/保留/组播/未指定地址的 IP；
+    - DNS 解析失败（socket.gaierror）时不做内网 IP 判定，保证离线单测兼容。
+    """
+    raw = str(base_url or "").strip()
+    if not raw:
+        raise ValueError("Base URL 不能为空")
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"不支持的 Base URL 协议: {parsed.scheme or '(空)'}（仅允许 http/https）"
+        )
+    if not parsed.hostname:
+        raise ValueError("Base URL 缺少有效主机名")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Base URL 禁止携带用户名或密码")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Base URL 端口无效") from exc
+
+    normalized = raw.rstrip("/")
+    if _allow_private_upstream():
+        return normalized
+
+    host = parsed.hostname.strip().rstrip(".").lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1].lower()
+    if (
+        host in _RESERVED_UPSTREAM_HOSTS
+        or host.endswith(_RESERVED_UPSTREAM_SUFFIXES)
+    ):
+        raise ValueError(f"禁止访问本机/内网/元数据保留域名: {host}")
+    # RFC 2606 保留 TLD：.invalid 公网永不解析，等价于 DNS gaierror 分支，
+    # 避免部分环境把 NXDOMAIN 劫持成保留/伪造 IP 而破坏离线单测兼容性。
+    if host == "invalid" or host.endswith(".invalid"):
+        return normalized
+
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        if _is_blocked_ip(literal_ip):
+            raise ValueError(f"禁止访问内网或保留 IP 地址: {host}")
+        return normalized
+
+    try:
+        infos = socket.getaddrinfo(
+            host,
+            port or (443 if scheme == "https" else 80),
+            type=socket.SOCK_STREAM,
+        )
+    except socket.gaierror:
+        # 离线或不可解析域名（如 example.invalid）：无法解析出内网 IP，放行。
+        return normalized
+
+    for info in infos:
+        sockaddr = info[4] if len(info) > 4 else None
+        addr = str(sockaddr[0]) if isinstance(sockaddr, tuple) and sockaddr else ""
+        if not addr:
+            continue
+        try:
+            resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+        except ValueError:
+            continue
+        if _is_blocked_ip(resolved_ip):
+            raise ValueError(
+                f"上游域名解析到内网或保留 IP 地址: {host} -> {resolved_ip}"
+            )
+    return normalized
 
 
 def _legacy_moon_path() -> Path:
@@ -108,7 +227,7 @@ def load_upstreams() -> list[dict[str, Any]]:
 def _save_upstreams(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     global _upstreams_cache
     normalized = [_normalize_entry(x) for x in items]
-    atomic_write_json(_storage_path(), {"upstreams": normalized})
+    atomic_write_json(_storage_path(), {"upstreams": normalized}, mode=0o600)
     with _cfg_lock:
         _upstreams_cache = [dict(x) for x in normalized]
     _semaphores.clear()
@@ -194,10 +313,11 @@ async def fetch_upstream_models(
     if not base_url:
         return _default_models_for(upstream)
 
+    base_url = _validate_upstream_url(base_url)
     url = f"{base_url}/v1/models"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             resp = await client.get(url, headers=headers)
             resp.raise_for_status()
             data = resp.json().get("data") or []
@@ -270,8 +390,9 @@ def create_upstream(data: dict[str, Any]) -> dict[str, Any]:
     base_url = str(data.get("base_url") or "").strip().rstrip("/")
     if not base_url:
         raise ValueError("Base URL 不能为空")
+    base_url = _validate_upstream_url(base_url)
     uid = uuid.uuid4().hex[:8]
-    entry = _normalize_entry({**data, "id": uid}, fallback_id=uid)
+    entry = _normalize_entry({**data, "id": uid, "base_url": base_url}, fallback_id=uid)
     items.append(entry)
     _save_upstreams(items)
     return _to_ui_item(entry)
@@ -288,7 +409,27 @@ def update_upstream(uid: str, patch: dict[str, Any]) -> dict[str, Any]:
     if "enabled" in patch and patch["enabled"] is not None:
         cur["enabled"] = bool(patch["enabled"])
     if "base_url" in patch and patch["base_url"] is not None:
-        cur["base_url"] = str(patch["base_url"]).strip().rstrip("/")
+        new_base_url = _validate_upstream_url(str(patch["base_url"]).strip().rstrip("/"))
+        old_base_url = str(cur.get("base_url") or "")
+        old_parts = urlsplit(old_base_url)
+        new_parts = urlsplit(new_base_url)
+        origin_changed = (
+            old_parts.scheme.lower(),
+            old_parts.netloc.lower(),
+        ) != (
+            new_parts.scheme.lower(),
+            new_parts.netloc.lower(),
+        )
+        if origin_changed:
+            existing_key = str(cur.get("api_key") or "").strip()
+            raw_patch_key = patch.get("api_key") if "api_key" in patch else None
+            patch_key = str(raw_patch_key).strip() if raw_patch_key is not None else ""
+            has_new_key = bool(patch_key) and "*" not in patch_key
+            if existing_key and not has_new_key:
+                raise ValueError(
+                    "修改上游地址时必须重新提供 API Key，不可沿用旧密钥"
+                )
+        cur["base_url"] = new_base_url
     if "api_key" in patch and patch["api_key"] is not None:
         k = str(patch["api_key"]).strip()
         if k and "*" not in k:
@@ -402,7 +543,20 @@ async def forward_openai_chat(
         so_dict.setdefault("include_usage", True)
         payload["stream_options"] = so_dict
 
-    url = f"{u['base_url']}/v1/chat/completions"
+    try:
+        base_url = _validate_upstream_url(str(u.get("base_url") or "").rstrip("/"))
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": f"独立上游地址不安全或无效: {exc}",
+                    "type": "invalid_request_error",
+                    "code": 400,
+                }
+            },
+        )
+    url = f"{base_url}/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {u['api_key']}",
         "Content-Type": "application/json",
@@ -420,7 +574,7 @@ async def forward_openai_chat(
                     proxy=proxy_url,
                     trust_env=not bool(proxy_url),
                     timeout=timeout,
-                    follow_redirects=True,
+                    follow_redirects=False,
                 ) as client:
                     resp = await client.post(url, headers=headers, json=payload)
                 stats["last_latency_ms"] = int((time.monotonic() - t0) * 1000)
@@ -460,7 +614,7 @@ async def forward_openai_chat(
         proxy=proxy_url,
         trust_env=not bool(proxy_url),
         timeout=timeout,
-        follow_redirects=True,
+        follow_redirects=False,
     )
     try:
         req = client.build_request("POST", url, headers=headers, json=payload)

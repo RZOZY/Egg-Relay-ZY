@@ -43,7 +43,7 @@ cd egg-relay
 ### 2. 部署本地反代 `aistudio-api`（运行在有代理、可访问 Google 的本机）
 1. 进入 `aistudio-api/`，配置环境变量（复制 `.env.example` 为 `.env`）：
    - `AISTUDIO_PORT=8080`
-   - `AISTUDIO_WEB_PASSWORD=<你的后台管理密码>`
+   - `AISTUDIO_WEB_PASSWORD=<你的后台管理密码>`（若留空，非测试环境下首次启动会自动生成高熵随机密码并写入 `aistudio-api/data/.web_password`，且默认只绑定 `127.0.0.1`）
    - `AISTUDIO_PROXY=<你的本地 HTTP/SOCKS5 代理，如 http://127.0.0.1:7890>`
 2. 一键初始化依赖、编译 `waa-signer` 签名器并启动服务（推荐）：
    - **Windows**：运行 `.\start.bat`（或双击 `start-gui.bat`）
@@ -110,10 +110,11 @@ docker compose up -d --build gateway
 | 变量名 | 说明 | 默认值 |
 |---|---|---|
 | `GATEWAY_UPSTREAM` | 上游 `aistudio-api` 地址 | Compose 默认 `http://aistudio-api:8080`，直接运行 `gateway.py` 默认 `http://127.0.0.1:8080` |
-| `GATEWAY_UPSTREAM_API_KEY` | 请求上游时自动替换的 API Key | Compose / `start.sh` 默认复用 `AISTUDIO_WEB_PASSWORD`，直接运行默认空 |
+| `GATEWAY_UPSTREAM_API_KEY` | 请求上游 `/v1/*` 推理接口时使用的专用 API Key（不复用 `AISTUDIO_WEB_PASSWORD`） | Compose / 直接运行默认空（建议在上游新建专用推理 Key）；`start.sh` 自动生成独立推理 Key 于 `aistudio-api/data/.gateway_api_key` 并注册进 `config.yaml` |
 | `GATEWAY_UPSTREAM_ADMIN_PASSWORD` | 统一控制台 `/upstream/*` 内嵌管理上游时自动登录的密码 | Compose / `start.sh` 默认复用 `AISTUDIO_WEB_PASSWORD` |
-| `GATEWAY_ADMIN_PASSWORD` | `/admin` 管理后台登录密码 | 留空时首次启动自动生成随机密码并保存在 `gateway/cache/.admin_password` |
-| `GATEWAY_ADMIN_PORTAL_TOKEN` | 无固定域名时用于临时隧道进入后台的私密路径 `/portal-<令牌>` | 留空时首次访问自动生成 16 位十六进制并保存在 `gateway/cache/.admin_portal_token` |
+| `GATEWAY_TRUSTED_PROXIES` | 受信任的反代 IP/CIDR（逗号分隔；仅来自受信任代理时采信 `CF-Connecting-IP`/`X-Forwarded-For`） | 留空（仅自动信任回环/私网/Tailscale CGNAT 本地反代节点） |
+| `GATEWAY_ADMIN_PASSWORD` | `/admin` 管理后台登录密码 | 留空时首次启动自动生成随机密码并保存在 `gateway/cache/.admin_password`（`0o600`） |
+| `GATEWAY_ADMIN_PORTAL_TOKEN` | 无固定域名时用于临时隧道进入后台的私密路径 `/portal-<令牌>` | 留空时首次访问自动生成 16 位十六进制并保存在 `gateway/cache/.admin_portal_token`（`0o600`） |
 | `GATEWAY_QUICK_ALLOW_ADMIN` | 是否允许直接通过 `*.trycloudflare.com/login` 进入后台 | `0`（关闭，仅允许持私密 `/portal-<令牌>` 的管理员登录） |
 | `GATEWAY_DOMAIN_SUFFIX` | 朋友子域名后缀（如 `.example.com`） | `.example.com`（此默认值下额外放行 InstaBox 等平台预览域名登录页） |
 | `GATEWAY_HOST` / `GATEWAY_BIND_HOST` / `GATEWAY_PORT` | 监听地址、Compose 宿主机绑定与端口 | 直接运行 `gateway.py` 默认 `127.0.0.1` / `3001`；`start.sh` 无 `config.yml` 时默认 `0.0.0.0` |

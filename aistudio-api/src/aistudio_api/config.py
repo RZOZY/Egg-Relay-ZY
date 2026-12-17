@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import secrets
 import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+from aistudio_api.infrastructure.utils.common import atomic_write_text
+
+_LOGGER = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_DATA_DIR = _PROJECT_ROOT / "data"
@@ -41,8 +47,61 @@ def _load_bool_env(*names: str, default: bool) -> bool:
     return value not in ("0", "false", "False")
 
 
+def _env_flag_enabled(*names: str) -> bool:
+    for name in names:
+        value = os.getenv(name)
+        if value is not None and value.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def _web_password_file() -> Path:
+    return resolve_data_dir() / ".web_password"
+
+
+def _load_web_password_from_file() -> str | None:
+    try:
+        path = _web_password_file()
+        if path.is_file():
+            value = path.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+    except OSError:
+        pass
+    return None
+
+
 def _load_web_password() -> str | None:
-    return os.getenv("AISTUDIO_WEB_PASSWORD") or os.getenv("AISTUDIO_ADMIN_PASSWORD")
+    env_value = os.getenv("AISTUDIO_WEB_PASSWORD") or os.getenv("AISTUDIO_ADMIN_PASSWORD")
+    if env_value and env_value.strip():
+        return env_value
+    return _load_web_password_from_file()
+
+
+def ensure_web_password_initialized(settings_obj: Settings) -> str | None:
+    """Fail-closed 管理密码初始化。
+
+    - 已有密码时直接返回；
+    - 显式设置 AISTUDIO_ALLOW_NO_AUTH（1/true/yes/on）时保持无密码；
+    - 否则优先读取数据目录下 .web_password，不存在则随机生成并以 0o600 落盘。
+    日志仅记录文件路径，绝不打印明文密码。
+    """
+    existing = getattr(settings_obj, "web_password", None)
+    if existing and str(existing).strip():
+        return str(existing)
+    if _env_flag_enabled("AISTUDIO_ALLOW_NO_AUTH"):
+        return None
+
+    password_path = _web_password_file()
+    password = _load_web_password_from_file()
+    if password is None:
+        password = secrets.token_urlsafe(12)
+        atomic_write_text(password_path, password, mode=0o600)
+        _LOGGER.info("已生成管理密码并保存到 %s", password_path)
+    else:
+        _LOGGER.info("已从 %s 加载管理密码", password_path)
+    settings_obj.web_password = password
+    return password
 
 
 def _load_dump_requests_env() -> bool:

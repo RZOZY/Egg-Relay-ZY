@@ -68,13 +68,78 @@ export const ROTATING_COOKIE_NAMES = [
   "__Secure-3PSIDCC",
 ];
 
+function stripHostBrackets(hostname) {
+  let host = String(hostname || "").trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  return host.replace(/\.$/, "");
+}
+
+export function isLocalOrPrivateHost(hostname) {
+  const host = stripHostBrackets(hostname);
+  if (!host) return false;
+  if (host === "localhost" || host === "::1" || host === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  if (
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".ts.net")
+  ) {
+    return true;
+  }
+  const parts = host.split(".");
+  if (
+    parts.length === 4 &&
+    parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)
+  ) {
+    const [a, b] = parts.map(Number);
+    if (a === 10) return true;
+    if (a === 127) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  // IPv6 链路本地/唯一本地地址（fe80::/10, fc00::/7）
+  if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+function extractHostnameFromServerInput(text) {
+  const authority = String(text || "").split(/[/?#]/, 1)[0];
+  try {
+    return new URL(`http://${authority}`).hostname;
+  } catch {
+    return authority.replace(/^[^@]*@/, "").replace(/:\d+$/, "");
+  }
+}
+
 export function normalizeServerUrl(raw) {
   let text = String(raw || "").trim();
   if (!text) return DEFAULT_SETTINGS.serverUrl;
   if (!/^https?:\/\//i.test(text)) {
-    text = `http://${text}`;
+    const hostname = extractHostnameFromServerInput(text);
+    const scheme = isLocalOrPrivateHost(hostname) ? "http" : "https";
+    text = `${scheme}://${text}`;
   }
   return text.replace(/\/+$/, "");
+}
+
+export function isInsecureRemoteHttpUrl(url) {
+  const text = String(url || "").trim();
+  if (!text) return false;
+  const normalized = normalizeServerUrl(text);
+  if (!/^http:\/\//i.test(normalized)) return false;
+  try {
+    const parsed = new URL(normalized);
+    return !isLocalOrPrivateHost(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 export function getOriginPattern(serverUrl) {

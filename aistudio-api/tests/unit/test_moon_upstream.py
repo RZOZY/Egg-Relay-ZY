@@ -40,6 +40,15 @@ class TestMoonUpstream(unittest.IsolatedAsyncioTestCase):
         active = 0
         max_active = 0
         seen_models: list[str] = []
+        fake_up = {
+            "id": "moon",
+            "name": "moon",
+            "enabled": True,
+            "base_url": "https://example.invalid",
+            "api_key": "sk-test",
+            "prefix": "moon-",
+            "max_concurrency": 1,
+        }
 
         class FakeClient:
             def __init__(self, *args, **kwargs):
@@ -65,7 +74,9 @@ class TestMoonUpstream(unittest.IsolatedAsyncioTestCase):
             "messages": [{"role": "user", "content": "hi"}],
             "stream": False,
         }
-        with patch.object(moon_upstream.httpx, "AsyncClient", FakeClient):
+        with patch.object(
+            moon_upstream, "load_upstreams", return_value=[fake_up]
+        ), patch.object(moon_upstream.httpx, "AsyncClient", FakeClient):
             r1, r2 = await asyncio.gather(
                 moon_upstream.forward_openai_chat(body, "moon-gemini-4-neon"),
                 moon_upstream.forward_openai_chat(body, "moon-gemini-4-neon"),
@@ -78,6 +89,15 @@ class TestMoonUpstream(unittest.IsolatedAsyncioTestCase):
     async def test_strict_one_concurrency_stream(self):
         active = 0
         max_active = 0
+        fake_up = {
+            "id": "moon",
+            "name": "moon",
+            "enabled": True,
+            "base_url": "https://example.invalid",
+            "api_key": "sk-test",
+            "prefix": "moon-",
+            "max_concurrency": 1,
+        }
 
         class FakeResp:
             status_code = 200
@@ -123,7 +143,9 @@ class TestMoonUpstream(unittest.IsolatedAsyncioTestCase):
             resp = await moon_upstream.forward_openai_chat(body, "moon-gemini-4-carbon")
             return await consume(resp)
 
-        with patch.object(moon_upstream.httpx, "AsyncClient", FakeClient):
+        with patch.object(
+            moon_upstream, "load_upstreams", return_value=[fake_up]
+        ), patch.object(moon_upstream.httpx, "AsyncClient", FakeClient):
             out1, out2 = await asyncio.gather(run_one(), run_one())
         self.assertIn(b"[DONE]", out1)
         self.assertIn(b"[DONE]", out2)

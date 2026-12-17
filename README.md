@@ -24,7 +24,7 @@ docker compose up -d --build
    - **登录密码**：使用 `.env` 中设置的 `GATEWAY_ADMIN_PASSWORD`；若留空，首次启动会自动生成随机初始密码并写入 `gateway/cache/.admin_password`（同时打印在 `docker compose logs gateway` 中）。
    - 登录后在 `/admin` 即可**同时完成两边的全部管理**：
      - 左侧 **「中转管理」**：创建分发给朋友的 `sk-...` 密钥、配置每模型调用配额、查看 7 周期日志、生成 `*.trycloudflare.com` 临时公网地址或切换固定前缀；
-     - 左侧 **「本地反代 (`aistudio-api`)」**：直接内嵌操作账号池与 Cookie、模型额度总量、系统与模型配置、独立上游与请求明细（配置了 `AISTUDIO_WEB_PASSWORD` 时自动免密联通；也支持单独打开 `http://127.0.0.1:8080`，侧栏底部带有一键跳转回 Egg Relay 的入口）。
+     - 左侧 **「本地反代 (`aistudio-api`)」**：直接内嵌操作账号池与 Cookie、模型额度总量、系统与模型配置、独立上游与请求明细（配置了 `AISTUDIO_WEB_PASSWORD` 时自动免密联通；若首次使用 Docker Compose 留空了 `.env`，可先查看 `aistudio-api/data/.web_password` 并建议在「系统与模型配置 → API 密钥管理」新建一条仅用于推理的 Key 填入 `.env` 的 `GATEWAY_UPSTREAM_API_KEY` 实现权限隔离；`start.sh` 启动原生一体包时会自动隔离生成两套随机凭据）。也支持单独打开 `http://127.0.0.1:8080`，侧栏底部带有一键跳转回 Egg Relay 的入口。
 2. **导入 Google AI Studio 账号 Cookie**：
    - 在本地浏览器安装仓库自带 Edge 扩展 **`extension/edge-cookie-sync/`**（开启 Edge 开发者模式 →「加载解压缩的扩展」），即可全自动获取并同步 Google AI Studio 登录 Cookie（含 `HttpOnly` 凭据）；也可在统一控制台「本地反代 → 账号池与 Cookie」中手动粘贴 Cookie JSON。
 

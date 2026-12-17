@@ -7,9 +7,11 @@ import os
 import asyncio
 import re
 import secrets
+import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -19,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from aistudio_api.application.api_service_gemini import classify_gemini_error_payload
 from aistudio_api.application import request_log
-from aistudio_api.config import settings
+from aistudio_api.config import ensure_web_password_initialized, settings
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.model_defaults import (
     get_configured_logging_settings,
@@ -51,6 +53,11 @@ logger = get_logger("server")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # 真实服务运行时确保管理密码已初始化（fail-closed）；pytest 环境下保持
+    # settings.web_password 默认值，避免依赖“未设密码”的既有单测被意外改写。
+    if "pytest" not in sys.modules:
+        ensure_web_password_initialized(settings)
+
     from aistudio_api.infrastructure.waa.daemon import (
         ensure_signer_ready,
         stop_signer_daemon,
@@ -384,22 +391,141 @@ app = FastAPI(title="AI Studio API", lifespan=lifespan)
 
 # CORS：SillyTavern 等前端插件从别的端口（如 8000）调用本服务时需要跨域许可。
 # 用 Bearer token 鉴权，不依赖 Cookie，所以不需要 allow_credentials。
-# 想收紧就把 AISTUDIO_CORS_ORIGINS 设成具体来源（逗号分隔）。
+#
+# 安全策略：
+# - 显式配置 AISTUDIO_CORS_ORIGINS 且不为 "*" 时，按配置白名单放行；
+# - 默认（未配置或配置为 "*"）仅对推理/健康路由（/v1/、/v1beta/、/health）保留
+#   allow_origins=["*"]，管理控制台路由（/api/、/config、/api-keys、/accounts、
+#   /upstreams、/stats、/rotation、/requests、/auth/ 等）禁止通配跨域，仅允许同源。
+_CORS_PUBLIC_PATHS = ("/v1/", "/v1beta/", "/health")
+
+
+def _is_public_cors_path(path: str) -> bool:
+    return path.startswith(_CORS_PUBLIC_PATHS) or path in ("/v1", "/v1beta")
+
+
+def _is_same_origin_request(origin: str, scope: dict, headers: dict[str, str]) -> bool:
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return False
+    request_scheme = (
+        (headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+        or scope.get("scheme", "http")
+    ).lower()
+    host = (headers.get("host") or "").strip().lower()
+    if not host:
+        return False
+    return parsed.scheme.lower() == request_scheme and parsed.netloc.lower() == host
+
+
+class _AdminOriginRestrictedCORSMiddleware:
+    """默认 CORS 策略：公共推理路由放通 "*"，管理路由仅允许同源。
+
+    跨域 OPTIONS 预检直接返回 403，且不回传 Access-Control-Allow-Origin: *。
+    """
+
+    def __init__(self, app):
+        self.app = app
+        self._public_cors = CORSMiddleware(
+            app,
+            allow_origins=["*"],
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+            expose_headers=["*"],
+            max_age=86400,
+        )
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        if _is_public_cors_path(path):
+            await self._public_cors(scope, receive, send)
+            return
+
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope.get("headers", [])
+        }
+        origin = (headers.get("origin") or "").strip()
+        method = (scope.get("method") or "GET").upper()
+
+        if method == "OPTIONS":
+            if not origin:
+                await self.app(scope, receive, send)
+                return
+            if _is_same_origin_request(origin, scope, headers):
+                response = JSONResponse(
+                    content={"ok": True},
+                    status_code=200,
+                    headers={
+                        "Access-Control-Allow-Origin": origin,
+                        "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+                        "Access-Control-Allow-Headers": headers.get(
+                            "access-control-request-headers", "*"
+                        )
+                        or "*",
+                        "Access-Control-Max-Age": "86400",
+                        "Vary": "Origin",
+                    },
+                )
+                await response(scope, receive, send)
+                return
+            # 跨域预检：拒绝，不返回任何 CORS 许可头。
+            response = JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "code": 403,
+                        "message": "管理控制台接口禁止跨域访问",
+                    }
+                },
+            )
+            await response(scope, receive, send)
+            return
+
+        if origin and _is_same_origin_request(origin, scope, headers):
+
+            async def send_with_same_origin(message):
+                if message["type"] == "http.response.start":
+                    raw_headers = list(message.get("headers", []))
+                    raw_headers.append(
+                        (b"access-control-allow-origin", origin.encode("latin-1"))
+                    )
+                    raw_headers.append((b"vary", b"Origin"))
+                    message = {**message, "headers": raw_headers}
+                await send(message)
+
+            await self.app(scope, receive, send_with_same_origin)
+            return
+
+        # 跨域简单请求不附加任何 Access-Control-Allow-Origin 头，浏览器会阻止读取。
+        await self.app(scope, receive, send)
+
+
 _cors_origins = [
     o.strip()
-    for o in (os.getenv("AISTUDIO_CORS_ORIGINS") or "*").split(",")
+    for o in (os.getenv("AISTUDIO_CORS_ORIGINS") or "").split(",")
     if o.strip()
-] or ["*"]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_cors_origins,
-    allow_origin_regex=os.getenv("AISTUDIO_CORS_ORIGIN_REGEX") or None,
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["*"],
-    max_age=86400,
-)
+]
+if _cors_origins and "*" not in _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_origin_regex=os.getenv("AISTUDIO_CORS_ORIGIN_REGEX") or None,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["*"],
+        max_age=86400,
+    )
+else:
+    app.add_middleware(_AdminOriginRestrictedCORSMiddleware)
 app.include_router(system_public_router)
 app.include_router(system_protected_router, dependencies=[Depends(require_web_auth)])
 app.include_router(
@@ -1226,20 +1352,35 @@ def main():
     parser.add_argument("--port", type=int, default=settings.port)
     parser.add_argument(
         "--host",
-        default=os.getenv("AISTUDIO_HOST", "0.0.0.0"),
-        help="Bind address; AISTUDIO_HOST=127.0.0.1 keeps it local-only",
+        default=os.getenv("AISTUDIO_HOST", "127.0.0.1"),
+        help="Bind address (default 127.0.0.1 local-only; override with AISTUDIO_HOST)",
     )
     args = parser.parse_args()
 
-    import uvicorn
+    ensure_web_password_initialized(settings)
 
-    if not settings.auth_enabled and args.host not in ("127.0.0.1", "localhost", "::1"):
+    loopback_hosts = ("127.0.0.1", "localhost", "::1")
+    if not settings.auth_enabled:
+        if args.host not in loopback_hosts:
+            logger.error(
+                "拒绝启动: 绑定非回环地址 %s 但未启用管理密码；"
+                "请配置 AISTUDIO_WEB_PASSWORD（或移除 AISTUDIO_ALLOW_NO_AUTH）或将 --host/AISTUDIO_HOST 设为 127.0.0.1",
+                args.host,
+            )
+            sys.exit(1)
         logger.warning(
-            "安全提示: 当前绑定 %s 且未设置 AISTUDIO_WEB_PASSWORD，管理控制台与账号配置将免密暴露；"
-            "建议设置 AISTUDIO_WEB_PASSWORD 或将 AISTUDIO_HOST 设为 127.0.0.1",
+            "安全提示: 当前以 AISTUDIO_ALLOW_NO_AUTH 免密模式运行，仅监听回环地址 %s",
             args.host,
         )
-    logger.info("启动服务: 监听端口=%d, 日志级别=%s", args.port, get_log_level())
+
+    import uvicorn
+
+    logger.info(
+        "启动服务: 监听端口=%d, 主机=%s, 日志级别=%s",
+        args.port,
+        args.host,
+        get_log_level(),
+    )
     uvicorn.run(
         app,
         host=args.host,

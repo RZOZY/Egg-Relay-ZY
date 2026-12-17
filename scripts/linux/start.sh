@@ -87,11 +87,67 @@ if [ "${ENABLE_TAILSCALE:-1}" != "0" ] && command -v tailscaled >/dev/null 2>&1;
 fi
 
 GW_UPSTREAM="${GATEWAY_UPSTREAM:-http://127.0.0.1:${AI_PORT}}"
+LOCAL_AISTUDIO_ENABLED=0
 if [ -d "$RELAY_DIR/aistudio-api" ] && { [ "${START_AISTUDIO:-0}" = "1" ] || [[ "$GW_UPSTREAM" == *"127.0.0.1:${AI_PORT}"* ]] || [[ "$GW_UPSTREAM" == *"localhost:${AI_PORT}"* ]]; }; then
+  LOCAL_AISTUDIO_ENABLED=1
+  mkdir -p "$RELAY_DIR/aistudio-api/data"
+  if [ -z "${AISTUDIO_WEB_PASSWORD:-}" ]; then
+    WEB_PW_FILE="$RELAY_DIR/aistudio-api/data/.web_password"
+    if [ -s "$WEB_PW_FILE" ]; then
+      AISTUDIO_WEB_PASSWORD="$(tr -d ' \r\n' < "$WEB_PW_FILE")"
+    else
+      AISTUDIO_WEB_PASSWORD="$("$VENV_PY" -c "import secrets; print(secrets.token_urlsafe(12))")"
+      (umask 077 && printf '%s\n' "$AISTUDIO_WEB_PASSWORD" > "$WEB_PW_FILE")
+    fi
+    export AISTUDIO_WEB_PASSWORD
+  fi
   if ! curl -sf "http://127.0.0.1:${AI_PORT}/health" >/dev/null 2>&1; then
     echo "[start] 正在启动本地上游 aistudio-api (:$AI_PORT)..."
     nohup bash "$RELAY_DIR/aistudio-api/start.sh" --port "$AI_PORT" \
       >"$RELAY_DIR/aistudio-api/aistudio.out.log" 2>"$RELAY_DIR/aistudio-api/aistudio.err.log" &
+    for _ in $(seq 1 20); do
+      if curl -sf "http://127.0.0.1:${AI_PORT}/health" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.5
+    done
+  fi
+  if [ -z "${GATEWAY_UPSTREAM_API_KEY:-}" ]; then
+    AI_PY="$RELAY_DIR/aistudio-api/.venv/bin/python"
+    GW_KEY_FILE="$RELAY_DIR/aistudio-api/data/.gateway_api_key"
+    if [ -s "$GW_KEY_FILE" ]; then
+      GATEWAY_UPSTREAM_API_KEY="$(tr -d ' \r\n' < "$GW_KEY_FILE")"
+    elif [ -x "$AI_PY" ]; then
+      GATEWAY_UPSTREAM_API_KEY="$("$VENV_PY" -c "import secrets; print('sk-aistudio-' + secrets.token_hex(16))")"
+      (umask 077 && printf '%s\n' "$GATEWAY_UPSTREAM_API_KEY" > "$GW_KEY_FILE")
+    fi
+    if [ -n "${GATEWAY_UPSTREAM_API_KEY:-}" ] && [ -x "$AI_PY" ]; then
+      AISTUDIO_DATA_DIR="$RELAY_DIR/aistudio-api/data" \
+      AISTUDIO_CONFIG_FILE="$RELAY_DIR/aistudio-api/data/config.yaml" \
+      "$AI_PY" -c "
+import os, yaml
+from pathlib import Path
+from datetime import datetime, timezone
+p = Path(os.environ['AISTUDIO_CONFIG_FILE'])
+p.parent.mkdir(parents=True, exist_ok=True)
+data = yaml.safe_load(p.read_text(encoding='utf-8')) if p.is_file() else {}
+if not isinstance(data, dict):
+    data = {}
+keys = data.get('api_keys') if isinstance(data.get('api_keys'), list) else []
+target = '''${GATEWAY_UPSTREAM_API_KEY}'''
+existing = {item.get('key') if isinstance(item, dict) else str(item) for item in keys}
+if target and target not in existing:
+    keys.append({'name': 'egg-gateway-inference', 'key': target, 'created_at': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')})
+    data['api_keys'] = keys
+    tmp = p.with_suffix('.yaml.tmp')
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, yaml.dump(data, allow_unicode=True, sort_keys=False).encode('utf-8'))
+    finally:
+        os.close(fd)
+    os.replace(tmp, p)
+" >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
@@ -112,7 +168,7 @@ if ! pgrep -f "$GW_DIR/gateway.py" >/dev/null 2>&1; then
   GATEWAY_HOST="$GW_BIND_HOST" \
   GATEWAY_PORT="$GW_PORT" \
   GATEWAY_UPSTREAM="$GW_UPSTREAM" \
-  GATEWAY_UPSTREAM_API_KEY="${GATEWAY_UPSTREAM_API_KEY:-${AISTUDIO_WEB_PASSWORD:-}}" \
+  GATEWAY_UPSTREAM_API_KEY="${GATEWAY_UPSTREAM_API_KEY:-}" \
   GATEWAY_UPSTREAM_ADMIN_PASSWORD="${GATEWAY_UPSTREAM_ADMIN_PASSWORD:-${AISTUDIO_WEB_PASSWORD:-}}" \
   GATEWAY_QUICK_ALLOW_ADMIN="${GATEWAY_QUICK_ALLOW_ADMIN:-0}" \
   GATEWAY_QUICK_URL_FILE="$QUICK_URL_FILE" \
@@ -177,7 +233,7 @@ elif ! pgrep -f "tunnel --url http://127.0.0.1:${GW_PORT}" >/dev/null 2>&1; then
 fi
 
 for _ in $(seq 1 10); do
-  if curl -sf "http://127.0.0.1:${GW_PORT}/__gateway/health" >/dev/null 2>&1; then
+  if curl -sf "http://127.0.0.1:${GW_PORT}/healthz" >/dev/null 2>&1; then
     break
   fi
   sleep 0.5
@@ -209,7 +265,13 @@ fi
 if [ -n "$QUICK_URL" ]; then
   echo "[start] 朋友 API 地址: ${QUICK_URL}/v1"
   if [ -n "$PORTAL_TOKEN" ]; then
-    echo "[start] 私密公网管理入口: ${QUICK_URL}/portal-${PORTAL_TOKEN}"
+    if [ -t 1 ]; then
+      echo "[start] 私密公网管理入口: ${QUICK_URL}/portal-${PORTAL_TOKEN}"
+    else
+      echo "[start] 私密公网管理入口已生成，可执行查看: printf '%s/portal-%s\n' \"$QUICK_URL\" \"\$(cat \"$GW_DIR/cache/.admin_portal_token\")\""
+    fi
+  elif [ -f "$GW_DIR/cache/.admin_portal_token" ]; then
+    echo "[start] 私密入口令牌文件: $GW_DIR/cache/.admin_portal_token"
   fi
 fi
 echo "[start] 本机/端口转发入口: http://127.0.0.1:${GW_PORT}/login (InstaBox 端口预览域名也可直接打开 /login)"

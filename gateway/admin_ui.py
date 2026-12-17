@@ -224,6 +224,11 @@ function getCookie(name) {
 
 async function api(url, opt = {}) {
   const headers = new Headers(opt.headers || {});
+  const method = String(opt.method || 'GET').toUpperCase();
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) && !headers.has('X-CSRF-Token')) {
+    const csrf = getCookie('gw_csrf');
+    if (csrf) headers.set('X-CSRF-Token', csrf);
+  }
   const r = await fetch(url, {...opt, headers});
   if (r.status === 401) {
     if (url.startsWith('/__gateway/')) { location.href = '/login'; }

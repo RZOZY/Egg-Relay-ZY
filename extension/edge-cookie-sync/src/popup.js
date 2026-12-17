@@ -2,6 +2,7 @@ import {
   checkServerStatus,
   collectGoogleCookies,
   getOriginPattern,
+  isInsecureRemoteHttpUrl,
   loadSettings,
   loadSyncState,
   normalizeServerUrl,
@@ -58,6 +59,11 @@ function showFeedback(text, kind = "info") {
   }
   el.feedbackBanner.className = `feedback ${kind}`;
   el.feedbackBanner.textContent = text;
+}
+
+function getInsecureHttpWarning(url) {
+  if (!isInsecureRemoteHttpUrl(url)) return "";
+  return "⚠️ 安全风险：当前使用明文 http:// 连接远程网关，Cookie 与管理密码将以明文传输，建议改用 https://；如确认风险可继续手动保存。";
 }
 
 function setSettingsExpanded(open) {
@@ -280,6 +286,16 @@ async function refreshAll() {
 
   const status = await checkServerStatus(settings);
   renderServerStatus(status);
+  const insecureWarning = getInsecureHttpWarning(settings.serverUrl);
+  if (insecureWarning) {
+    const existing = String(el.feedbackBanner.textContent || "").trim();
+    showFeedback(
+      existing && existing !== insecureWarning
+        ? `${existing} | ${insecureWarning}`
+        : insecureWarning,
+      "err"
+    );
+  }
 }
 
 async function persistFormSettings({ askPermission = false } = {}) {
@@ -351,9 +367,14 @@ el.saveSettingsBtn.addEventListener("click", async () => {
   if (!saved) return;
   const status = await checkServerStatus(saved);
   renderServerStatus(status);
+  const insecureWarning = getInsecureHttpWarning(saved.serverUrl);
   if (status.online && status.authOk) {
-    showFeedback("设置已保存，网关连接正常", "ok");
     setSettingsExpanded(false);
+  }
+  if (insecureWarning) {
+    showFeedback(insecureWarning, "err");
+  } else if (status.online && status.authOk) {
+    showFeedback("设置已保存，网关连接正常", "ok");
   } else if (!status.online) {
     showFeedback("设置已保存，但当前无法连接到网关，请确认程序已启动", "err");
   }
@@ -372,6 +393,11 @@ el.autoSyncToggle.addEventListener("change", async () => {
 el.refreshBtn.addEventListener("click", async () => {
   showFeedback("", "info");
   await refreshAll();
+});
+
+el.serverUrlInput.addEventListener("change", () => {
+  const warning = getInsecureHttpWarning(el.serverUrlInput.value);
+  if (warning) showFeedback(warning, "err");
 });
 
 el.openAiStudioBtn.addEventListener("click", () => {

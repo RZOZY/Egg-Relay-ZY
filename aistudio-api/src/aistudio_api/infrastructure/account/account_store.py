@@ -16,7 +16,7 @@ from aistudio_api.infrastructure.utils.common import atomic_write_json
 
 
 def _atomic_write_json(path: Path, data: object) -> None:
-    atomic_write_json(path, data, compact=True)
+    atomic_write_json(path, data, compact=True, mode=0o600)
 
 
 # 默认搜索路径（与 config.py 保持一致）
