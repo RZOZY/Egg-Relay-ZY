@@ -604,7 +604,7 @@ def build_zy_router(
             name_prefix=name_prefix,
         )
         return Response(
-            content=bat_content.encode("ascii"),
+            content=bat_content.encode("utf-8"),
             media_type="application/octet-stream",
             headers={
                 "Content-Disposition": 'attachment; filename="egg-relay-local-login.bat"',
