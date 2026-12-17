@@ -79,9 +79,16 @@ case "$cmd" in
       if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
         start_one cloudflared "$ROOT_DIR/bin/cloudflared" tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN"
       else
+        : > "$LOG_DIR/cloudflared.log"
         start_one cloudflared "$ROOT_DIR/bin/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:${GATEWAY_PORT}"
-        sleep 4
-        QURL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG_DIR/cloudflared.log" | tail -n 1 || true)"
+        QURL=""
+        for _i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+          sleep 1
+          QURL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG_DIR/cloudflared.log" | tail -n 1 || true)"
+          if [ -n "$QURL" ]; then
+            break
+          fi
+        done
         if [ -n "$QURL" ]; then
           mkdir -p "$ROOT_DIR/cloudflared"
           echo "$QURL" > "$ROOT_DIR/cloudflared/current-url.txt"
