@@ -740,10 +740,16 @@ async function rotateQuickUrl() {
   msg.textContent = '正在连接 Cloudflare 申请 *.trycloudflare.com 临时地址（最长约 20 秒）...';
   try {
     const d = await api('/__gateway/quick-url/rotate', {method: 'POST'});
+    if (location.hostname.endsWith('.trycloudflare.com') && d.portal_url) {
+      $('friend-msg').style.color = 'var(--ok)';
+      $('friend-msg').innerHTML = `新临时地址已就绪！朋友 API：<span class="mono">${esc(d.api_url || '')}</span><br>即将跳转新私密管理入口（若未自动跳转请点击）：<a href="${esc(d.portal_url)}" style="font-weight:700">${esc(d.portal_url)}</a>`;
+      setTimeout(() => { location.replace(d.portal_url); }, 2200);
+      return;
+    }
     await loadFriend();
     if (d.api_url) {
       $('friend-msg').style.color = 'var(--ok)';
-      $('friend-msg').textContent = '新临时地址已就绪: ' + d.api_url;
+      $('friend-msg').textContent = '新临时地址已就绪: ' + d.api_url + (d.portal_url ? ' （私密入口已同步更新）' : '');
     }
   } finally {
     if ($('btn-quick-rotate')) {

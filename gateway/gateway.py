@@ -37,9 +37,11 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -909,14 +911,14 @@ def _is_admin_entry(request: Request, *, check_cookie: bool = True) -> bool:
         if QUICK_ALLOW_ADMIN:
             return True
         return check_cookie and _admin_cookie_ok(request)
+    slug = _slug_of(host)
+    if slug and slug != ADMIN_SLUG:
+        return False
     if not _is_public(request):
         if host in ("127.0.0.1", "localhost", "::1") or _is_literal_ip(host):
             return True
         if host:
-            slug = _slug_of(host)
-            if not slug or slug == ADMIN_SLUG:
-                return True
-    slug = _slug_of(host)
+            return True
     if slug == ADMIN_SLUG or host == DOMAIN_SUFFIX.lstrip("."):
         return True
     # 未配置自定义多子域名规则（DOMAIN_SUFFIX 为默认 .example.com）时，
@@ -927,6 +929,13 @@ def _is_admin_entry(request: Request, *, check_cookie: bool = True) -> bool:
         and host not in ("127.0.0.1", "localhost", "::1")
         and not _is_literal_ip(host)
         and not host.endswith(".example.com")
+    ):
+        return True
+    # 已通过 /portal-<令牌> 获发签名 Cookie 的管理员，允许在预览域名等非朋友入口继续操作 /admin 与 /upstream/*
+    if (
+        check_cookie
+        and not (_is_public(request) and _is_literal_ip(host))
+        and _admin_cookie_ok(request)
     ):
         return True
     return False
@@ -940,9 +949,7 @@ def _is_portal_login_allowed(request: Request) -> bool:
     slug = _slug_of(host)
     if slug and slug != ADMIN_SLUG:
         return False
-    return _is_admin_entry(request, check_cookie=False) or (
-        _is_public(request) and not _is_literal_ip(host) and host not in ("127.0.0.1", "localhost", "::1")
-    )
+    return bool(host)
 
 
 @app.get("/login")
@@ -970,12 +977,32 @@ _LOGIN_MAX_FAILS = 5
 _LOGIN_WINDOW = 300.0
 
 
+def _is_trusted_proxy_peer(peer_host: str) -> bool:
+    clean = (peer_host or "").strip().strip("[]")
+    if not clean:
+        return False
+    try:
+        addr = ipaddress.ip_address(clean)
+        return addr.is_loopback or addr.is_private or addr.is_link_local
+    except ValueError:
+        return False
+
+
 def _client_ip(request: Request) -> str:
-    return (
-        request.headers.get("cf-connecting-ip")
-        or (request.client.host if request.client else "")
-        or "unknown"
-    )
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    peer = request.client.host if request.client else ""
+    if _is_trusted_proxy_peer(peer):
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            first = xff.split(",", 1)[0].strip()
+            if first:
+                return first
+    return peer or "unknown"
 
 
 def _login_blocked(ip: str) -> int:
@@ -1122,11 +1149,12 @@ async def gateway_login(request: Request) -> Response:
             return JSONResponse({"error": "not found"}, status_code=404)
 
     ip = _client_ip(request)
-    wait = _login_blocked(ip)
+    rate_key = f"{ip}:portal" if portal_ok else f"{ip}:login"
+    wait = _login_blocked(rate_key)
     if wait > 0:
         return _oa_error(
             429,
-            f"登录失败次数过多，请 {wait} 秒后再试。",
+            f"登录失败次数过多，请 {wait} 秒后再试。可在服务端查看 gateway/cache/.admin_password 或 .env 的 GATEWAY_ADMIN_PASSWORD。",
             "rate_limit_error",
         )
 
@@ -1136,13 +1164,13 @@ async def gateway_login(request: Request) -> Response:
 
     expected = _admin_password()
     if not hmac.compare_digest(pwd, expected):
-        _login_fail(ip)
+        _login_fail(rate_key)
         return JSONResponse(
             {"success": False, "message": "密码错误，请重试"},
             status_code=401,
         )
 
-    _login_success(ip)
+    _login_success(rate_key)
     resp = JSONResponse({"success": True, "uid": 1})
     _issue_admin_cookie(resp, uid=1)
     return resp
@@ -1470,26 +1498,40 @@ def _resolve_cloudflared_exe() -> str | None:
     return shutil.which(raw)
 
 
-def _stop_quick_tunnels() -> None:
-    """只停止本网关启动的 quick tunnel（--url），绝不碰命名隧道。"""
+_ACTIVE_QUICK_LOG: Path | None = None
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    except Exception:
+        pass
+
+
+def _stop_quick_tunnels(*, keep_pids: set[int] | None = None) -> None:
+    """只停止 quick tunnel（--url），绝不碰命名隧道，且支持保留指定新进程 PID。"""
     global _QUICK_PROC
-    if _QUICK_PROC is not None:
-        try:
-            if _QUICK_PROC.poll() is None:
-                _QUICK_PROC.terminate()
-                try:
-                    _QUICK_PROC.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    _QUICK_PROC.kill()
-        except Exception:
-            pass
+    keep = {int(p) for p in (keep_pids or set()) if p}
+    if _QUICK_PROC is not None and _QUICK_PROC.pid not in keep:
+        _terminate_proc(_QUICK_PROC)
         _QUICK_PROC = None
 
     if os.name == "nt":
+        keep_filter = ""
+        if keep:
+            joined = ",".join(str(p) for p in sorted(keep))
+            keep_filter = f" -and ($_.ProcessId -notin @({joined}))"
         script = (
             "Get-CimInstance Win32_Process -Filter \"Name='cloudflared.exe'\" | "
             f"Where-Object {{ $_.CommandLine -like '*--url {QUICK_TUNNEL_TARGET}*' "
-            "-and $_.CommandLine -notlike '*tunnel*run*' } | "
+            f"-and $_.CommandLine -notlike '*tunnel*run*'{keep_filter} }} | "
             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
         )
         try:
@@ -1501,26 +1543,58 @@ def _stop_quick_tunnels() -> None:
         except Exception:
             pass
     else:
-        pkill_bin = shutil.which("pkill")
-        if pkill_bin:
+        pgrep_bin = shutil.which("pgrep")
+        if pgrep_bin:
             try:
-                subprocess.run(
-                    [pkill_bin, "-f", f"cloudflared.*--url {QUICK_TUNNEL_TARGET}"],
+                res = subprocess.run(
+                    [pgrep_bin, "-f", f"cloudflared.*--url {QUICK_TUNNEL_TARGET}"],
                     capture_output=True,
+                    text=True,
                     timeout=5,
                 )
+                for line in (res.stdout or "").splitlines():
+                    try:
+                        pid = int(line.strip())
+                    except ValueError:
+                        continue
+                    if pid in keep or pid == os.getpid():
+                        continue
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
             except Exception:
                 pass
+        elif not keep:
+            pkill_bin = shutil.which("pkill")
+            if pkill_bin:
+                try:
+                    subprocess.run(
+                        [pkill_bin, "-f", f"cloudflared.*--url {QUICK_TUNNEL_TARGET}"],
+                        capture_output=True,
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
 
 
-def _start_quick_tunnel() -> tuple[bool, str]:
-    """清空代理变量后后台拉起 quick tunnel，日志写进 QUICK_LOG_FILE。"""
-    global _QUICK_PROC
+def _next_quick_log_file() -> Path:
+    alt = QUICK_LOG_FILE.with_name(f"{QUICK_LOG_FILE.stem}.alt{QUICK_LOG_FILE.suffix}")
+    if _ACTIVE_QUICK_LOG == QUICK_LOG_FILE:
+        return alt
+    return QUICK_LOG_FILE
+
+
+def _start_quick_tunnel(log_file: Path | None = None) -> tuple[bool, str, Path]:
+    """清空代理变量后后台拉起 quick tunnel，日志写进目标 log_file。"""
+    global _QUICK_PROC, _ACTIVE_QUICK_LOG
+    target_log = log_file or QUICK_LOG_FILE
     exe = _resolve_cloudflared_exe()
     if not exe:
         return (
             False,
             "未检测到 cloudflared 可执行文件，请先安装 cloudflared（或设置环境变量 GATEWAY_CLOUDFLARED_EXE）。",
+            target_log,
         )
 
     env = os.environ.copy()
@@ -1529,8 +1603,8 @@ def _start_quick_tunnel() -> tuple[bool, str]:
         env.pop(key, None)
     env["NO_PROXY"] = "*"
     try:
-        QUICK_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        QUICK_LOG_FILE.write_text("", encoding="utf-8")
+        target_log.parent.mkdir(parents=True, exist_ok=True)
+        target_log.write_text("", encoding="utf-8")
     except Exception:
         pass
 
@@ -1556,25 +1630,27 @@ def _start_quick_tunnel() -> tuple[bool, str]:
                 "--no-autoupdate",
                 "--edge-ip-version", "4",
                 "--protocol", "http2",
-                "--logfile", str(QUICK_LOG_FILE),
+                "--logfile", str(target_log),
                 "--url", QUICK_TUNNEL_TARGET,
             ],
             **popen_kwargs,
         )
+        _ACTIVE_QUICK_LOG = target_log
     except OSError as exc:
         _QUICK_PROC = None
-        return False, f"启动 cloudflared 失败: {exc}"
-    return True, ""
+        return False, f"启动 cloudflared 失败: {exc}", target_log
+    return True, "", target_log
 
 
-def _wait_quick_url(timeout: float = 20.0) -> str:
+def _wait_quick_url(timeout: float = 20.0, log_file: Path | None = None) -> str:
     """从 quick tunnel 日志里等出 https://xxx.trycloudflare.com 并原子落盘。"""
+    src_log = log_file or _ACTIVE_QUICK_LOG or QUICK_LOG_FILE
     deadline = time.time() + timeout
     while time.time() < deadline:
         if _QUICK_PROC is not None and _QUICK_PROC.poll() is not None:
             break
         try:
-            text = QUICK_LOG_FILE.read_text(encoding="utf-8", errors="ignore")
+            text = src_log.read_text(encoding="utf-8", errors="ignore")
         except Exception:
             text = ""
         match = _QUICK_URL_RE.search(text)
@@ -1592,14 +1668,41 @@ def _wait_quick_url(timeout: float = 20.0) -> str:
     return ""
 
 
-def _rotate_quick_tunnel() -> tuple[str, str]:
-    _stop_quick_tunnels()
-    ok, err = _start_quick_tunnel()
+def _finish_quick_cleanup(old_proc: subprocess.Popen[bytes] | None, keep_pids: set[int]) -> None:
+    if old_proc is not None and old_proc.pid not in keep_pids:
+        _terminate_proc(old_proc)
+    _stop_quick_tunnels(keep_pids=keep_pids)
+
+
+def _rotate_quick_tunnel(delay_stop: float = 0.0) -> tuple[str, str]:
+    global _QUICK_PROC, _ACTIVE_QUICK_LOG
+    old_proc = _QUICK_PROC
+    old_log = _ACTIVE_QUICK_LOG
+    new_log = _next_quick_log_file() if delay_stop > 0 else QUICK_LOG_FILE
+    if delay_stop <= 0:
+        _stop_quick_tunnels()
+    ok, err, used_log = _start_quick_tunnel(new_log)
     if not ok:
+        if delay_stop > 0:
+            _QUICK_PROC = old_proc
+            _ACTIVE_QUICK_LOG = old_log
         return "", err
-    url = _wait_quick_url(20.0)
+    new_proc = _QUICK_PROC
+    url = _wait_quick_url(20.0, log_file=used_log)
     if not url:
-        return "", f"20 秒内没拿到新临时地址，请查看日志：{QUICK_LOG_FILE}"
+        if new_proc is not None and new_proc is not old_proc:
+            _terminate_proc(new_proc)
+        if delay_stop > 0:
+            _QUICK_PROC = old_proc
+            _ACTIVE_QUICK_LOG = old_log
+        return "", f"20 秒内没拿到新临时地址，请查看日志：{used_log}"
+    keep = {new_proc.pid} if new_proc is not None else set()
+    if delay_stop > 0:
+        t = threading.Timer(delay_stop, _finish_quick_cleanup, args=(old_proc, keep))
+        t.daemon = True
+        t.start()
+    else:
+        _stop_quick_tunnels(keep_pids=keep)
     return url, ""
 
 
@@ -1621,11 +1724,21 @@ async def quick_url_rotate(request: Request) -> Response:
         return JSONResponse({"error": "not found"}, status_code=404)
     if not _admin_cookie_ok(request):
         return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
-    url, err = await asyncio.to_thread(_rotate_quick_tunnel)
+    from_quick = _host_of(request).endswith(".trycloudflare.com")
+    url, err = await asyncio.to_thread(_rotate_quick_tunnel, 5.0 if from_quick else 0.0)
     if not url:
         status = 503 if "未检测到 cloudflared" in err or "启动 cloudflared 失败" in err else 504
         return JSONResponse({"success": False, "message": err}, status_code=status)
-    return JSONResponse({"success": True, "url": url, "api_url": f"{url}/v1"})
+    portal_url = f"{url}/portal-{_admin_portal_token()}"
+    return JSONResponse(
+        {
+            "success": True,
+            "url": url,
+            "api_url": f"{url}/v1",
+            "portal_url": portal_url,
+            "rotated_from_quick": from_quick,
+        }
+    )
 
 
 

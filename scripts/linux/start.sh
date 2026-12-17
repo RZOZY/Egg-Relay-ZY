@@ -130,6 +130,7 @@ elif command -v cloudflared >/dev/null 2>&1; then
 fi
 
 if [ -n "$CF_BIN" ] && [ -f "$RELAY_DIR/cloudflared/config.yml" ]; then
+  rm -f "$QUICK_URL_FILE"
   if ! pgrep -f "run $TUNNEL_NAME" >/dev/null 2>&1; then
     rm -f "$RELAY_DIR/cloudflared/named.log"
     nohup "$CF_BIN" tunnel \
@@ -155,11 +156,28 @@ elif [ -n "$CF_BIN" ] && [ "${AUTO_QUICK_TUNNEL:-1}" != "0" ]; then
       fi
       sleep 0.5
     done
+    if [ ! -s "$QUICK_URL_FILE" ]; then
+      (
+        for _ in $(seq 1 40); do
+          qurl="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
+          if [ -n "$qurl" ]; then
+            printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
+            break
+          fi
+          sleep 0.5
+        done
+      ) >/dev/null 2>&1 &
+    fi
+  elif [ ! -s "$QUICK_URL_FILE" ] && [ -f "$QUICK_LOG_FILE" ]; then
+    qurl="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
+    [ -n "$qurl" ] && printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
   fi
+elif ! pgrep -f "tunnel --url http://127.0.0.1:${GW_PORT}" >/dev/null 2>&1; then
+  rm -f "$QUICK_URL_FILE"
 fi
 
 for _ in $(seq 1 10); do
-  if curl -sf "http://127.0.0.1:${GW_PORT}/health" >/dev/null 2>&1; then
+  if curl -sf "http://127.0.0.1:${GW_PORT}/__gateway/health" >/dev/null 2>&1; then
     break
   fi
   sleep 0.5

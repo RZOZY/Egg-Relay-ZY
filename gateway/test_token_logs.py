@@ -1512,6 +1512,215 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         finally:
             gateway.DOMAIN_SUFFIX = orig_suffix
 
+    def test_rotate_quick_tunnel_from_quick_host_delays_old_stop_and_returns_portal_url(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        orig_url_file = gateway.QUICK_URL_FILE
+        orig_proc = gateway._QUICK_PROC
+        orig_log = gateway._ACTIVE_QUICK_LOG
+        orig_portal_env = os.environ.get("GATEWAY_ADMIN_PORTAL_TOKEN")
+        gateway.QUICK_URL_FILE = _tmp_path("rot-quick-url.txt")
+        gateway.QUICK_URL_FILE.write_text("https://old-abc.trycloudflare.com\n", encoding="utf-8")
+        os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = "1122334455667788"
+        gateway._ADMIN_SESSIONS["ut-rot"] = time.time() + 3600
+        try:
+            # 1. HTTP 入口层：在旧临时域名内点击切换，会传入 delay_stop=5.0 并返回新 portal_url
+            quick_adm = TestClient(gateway.app, base_url="https://old-abc.trycloudflare.com")
+            quick_adm.cookies.set("gw_admin", "ut-rot", domain="old-abc.trycloudflare.com")
+            with mock.patch.object(
+                gateway,
+                "_rotate_quick_tunnel",
+                return_value=("https://new-xyz.trycloudflare.com", ""),
+            ) as rot_mock:
+                res = quick_adm.post("/__gateway/quick-url/rotate")
+            self.assertEqual(res.status_code, 200)
+            rot_mock.assert_called_once_with(5.0)
+            body = res.json()
+            self.assertTrue(body["success"])
+            self.assertTrue(body["rotated_from_quick"])
+            self.assertEqual(body["url"], "https://new-xyz.trycloudflare.com")
+            self.assertEqual(body["api_url"], "https://new-xyz.trycloudflare.com/v1")
+            self.assertEqual(
+                body["portal_url"],
+                "https://new-xyz.trycloudflare.com/portal-1122334455667788",
+            )
+            self.assertIn("d.portal_url", gateway.admin_ui.ADMIN_HTML)
+
+            # 2. _rotate_quick_tunnel(delay_stop=5.0) 先启动新进程、延后杀旧进程；失败时保留旧进程
+            old_proc = mock.MagicMock(pid=101)
+            new_proc = mock.MagicMock(pid=202)
+            gateway._QUICK_PROC = old_proc
+            used_log = _tmp_path("rot.alt.log")
+
+            def _fake_start(log_file=None):
+                gateway._QUICK_PROC = new_proc
+                return True, "", used_log
+
+            started_timers = []
+
+            class _FakeTimer:
+                def __init__(self, interval, fn, args=()):
+                    self.interval = interval
+                    self.fn = fn
+                    self.args = args
+                    self.daemon = False
+
+                def start(self):
+                    started_timers.append(self)
+
+            with (
+                mock.patch.object(gateway, "_start_quick_tunnel", side_effect=_fake_start),
+                mock.patch.object(gateway, "_wait_quick_url", return_value="https://new-xyz.trycloudflare.com"),
+                mock.patch.object(gateway, "_terminate_proc") as term_mock,
+                mock.patch.object(gateway, "_stop_quick_tunnels") as stop_mock,
+                mock.patch.object(gateway.threading, "Timer", _FakeTimer),
+            ):
+                u, err = gateway._rotate_quick_tunnel(delay_stop=5.0)
+            self.assertEqual(err, "")
+            self.assertEqual(u, "https://new-xyz.trycloudflare.com")
+            term_mock.assert_not_called()
+            stop_mock.assert_not_called()
+            self.assertEqual(len(started_timers), 1)
+            self.assertEqual(started_timers[0].interval, 5.0)
+
+            # 若新隧道启动超时，仅回收新进程、不杀原有 old_proc
+            gateway._QUICK_PROC = old_proc
+            with (
+                mock.patch.object(gateway, "_start_quick_tunnel", side_effect=_fake_start),
+                mock.patch.object(gateway, "_wait_quick_url", return_value=""),
+                mock.patch.object(gateway, "_terminate_proc") as term_mock2,
+            ):
+                u2, err2 = gateway._rotate_quick_tunnel(delay_stop=5.0)
+            self.assertEqual(u2, "")
+            self.assertIn("20 秒内没拿到新临时地址", err2)
+            term_mock2.assert_called_once_with(new_proc)
+            self.assertIs(gateway._QUICK_PROC, old_proc)
+        finally:
+            gateway.QUICK_URL_FILE = orig_url_file
+            gateway._QUICK_PROC = orig_proc
+            gateway._ACTIVE_QUICK_LOG = orig_log
+            gateway._ADMIN_SESSIONS.pop("ut-rot", None)
+            if orig_portal_env is None:
+                os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
+            else:
+                os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = orig_portal_env
+
+    def test_portal_login_and_cookie_work_on_preview_domain_even_with_custom_domain_suffix(self):
+        orig_suffix = gateway.DOMAIN_SUFFIX
+        orig_client = gateway._client
+        orig_portal_env = os.environ.get("GATEWAY_ADMIN_PORTAL_TOKEN")
+        gateway.DOMAIN_SUFFIX = ".custom.dev"
+        os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = "feedface87654321"
+
+        class _HtmlClient:
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                class _Resp:
+                    status_code = 200
+                    headers = {"content-type": "text/html; charset=utf-8"}
+                    content = b"<!doctype html><html><head></head><body>ok</body></html>"
+                return _Resp()
+
+            async def get(self, url, headers=None, timeout=None):
+                return await self.request("GET", url, headers=headers, timeout=timeout)
+
+        gateway._client = _HtmlClient()
+        try:
+            # 1. 朋友子域名即使带私密口令或有效 cookie 仍一律 404
+            friend = TestClient(gateway.app, base_url="https://friend.custom.dev")
+            self.assertEqual(friend.get("/portal-feedface87654321").status_code, 404)
+            gateway._ADMIN_SESSIONS["ut-friend"] = time.time() + 3600
+            friend.cookies.set("gw_admin", "ut-friend", domain="friend.custom.dev")
+            self.assertEqual(friend.get("/admin").status_code, 404)
+            gateway._ADMIN_SESSIONS.pop("ut-friend", None)
+
+            # 2. 自定义域名下，预览域名的普通 /login 保持关闭，但 /portal-<令牌>（无论是否带 cf 头）可正常登录并进 /admin
+            preview = TestClient(gateway.app, base_url="https://3001-box.instabox.sh")
+            self.assertEqual(preview.get("/login", headers={"cf-connecting-ip": "1.2.3.4"}).status_code, 404)
+            self.assertEqual(preview.get("/portal-feedface87654321").status_code, 200)
+            self.assertEqual(
+                preview.get("/portal-feedface87654321", headers={"cf-connecting-ip": "1.2.3.4"}).status_code,
+                200,
+            )
+            r_login = preview.post(
+                "/__gateway/login",
+                headers={"cf-connecting-ip": "1.2.3.4"},
+                json={"password": gateway._admin_password(), "portal": "feedface87654321"},
+            )
+            self.assertEqual(r_login.status_code, 200)
+            self.assertEqual(preview.get("/admin", headers={"cf-connecting-ip": "1.2.3.4"}).status_code, 200)
+            self.assertEqual(
+                preview.get(
+                    "/upstream/",
+                    headers={"cf-connecting-ip": "1.2.3.4", "Accept": "text/html"},
+                ).status_code,
+                200,
+            )
+        finally:
+            gateway.DOMAIN_SUFFIX = orig_suffix
+            gateway._client = orig_client
+            if orig_portal_env is None:
+                os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
+            else:
+                os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = orig_portal_env
+
+    def test_trusted_proxy_headers_and_portal_rate_limit_isolation(self):
+        from types import SimpleNamespace
+
+        req_local_proxy = SimpleNamespace(
+            headers={"x-forwarded-for": "203.0.113.9, 10.0.0.1"},
+            client=SimpleNamespace(host="127.0.0.1"),
+        )
+        self.assertEqual(gateway._client_ip(req_local_proxy), "203.0.113.9")
+
+        req_public_spoof = SimpleNamespace(
+            headers={"x-forwarded-for": "203.0.113.9"},
+            client=SimpleNamespace(host="8.8.8.8"),
+        )
+        self.assertEqual(gateway._client_ip(req_public_spoof), "8.8.8.8")
+
+        orig_fails = dict(gateway._LOGIN_FAILS)
+        orig_portal_env = os.environ.get("GATEWAY_ADMIN_PORTAL_TOKEN")
+        orig_suffix = gateway.DOMAIN_SUFFIX
+        gateway.DOMAIN_SUFFIX = ".example.com"
+        os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = "aabbccdd11223344"
+        test_ip = "198.51.100.88"
+        gateway._LOGIN_FAILS.pop(f"{test_ip}:login", None)
+        gateway._LOGIN_FAILS.pop(f"{test_ip}:portal", None)
+        try:
+            c = TestClient(gateway.app, base_url=ADMIN_HOST)
+            for _ in range(gateway._LOGIN_MAX_FAILS):
+                bad = c.post(
+                    "/__gateway/login",
+                    headers={"cf-connecting-ip": test_ip},
+                    json={"password": "wrong-password"},
+                )
+                self.assertEqual(bad.status_code, 401)
+            locked = c.post(
+                "/__gateway/login",
+                headers={"cf-connecting-ip": test_ip},
+                json={"password": gateway._admin_password()},
+            )
+            self.assertEqual(locked.status_code, 429)
+            self.assertIn(".admin_password", locked.text)
+
+            # 同 IP 通过私密 /portal-<令牌> 不受 /login 错误次数连坐
+            ok = c.post(
+                "/__gateway/login",
+                headers={"cf-connecting-ip": test_ip},
+                json={"password": gateway._admin_password(), "portal": "aabbccdd11223344"},
+            )
+            self.assertEqual(ok.status_code, 200)
+            self.assertTrue(ok.json()["success"])
+        finally:
+            gateway._LOGIN_FAILS.clear()
+            gateway._LOGIN_FAILS.update(orig_fails)
+            gateway.DOMAIN_SUFFIX = orig_suffix
+            if orig_portal_env is None:
+                os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
+            else:
+                os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = orig_portal_env
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
