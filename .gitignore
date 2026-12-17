@@ -4,8 +4,10 @@
 !.env.example
 .admin_secret
 .admin_password
+.admin_portal_token
 */.admin_secret
 */.admin_password
+*/.admin_portal_token
 gateway/current-slug.txt
 
 # Databases & runtime data
