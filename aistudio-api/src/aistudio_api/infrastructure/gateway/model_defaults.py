@@ -353,7 +353,7 @@ def _default_config() -> dict[str, object]:
         },
         "rotator": {
             "max_retries": 5,
-            "strategy": "sticky",
+            "strategy": "quota_balanced",
             "stickiness_bonus": 400.0,
             "stickiness_threshold": 0.8,
             "drip_penalty": 500.0,
@@ -1136,6 +1136,43 @@ def get_configured_rotator_settings(
     def_rotator = _default_config().get("rotator")
     if isinstance(def_rotator, dict):
         return def_rotator
+    return {"strategy": "quota_balanced", "cooldowns": {}}
+
+
+def update_configured_rotator_strategy(
+    strategy: str,
+    config_path: str | os.PathLike[str] | None = None,
+) -> str:
+    """更新 config.yaml 中的 rotator.strategy 并立即刷新缓存。"""
+    clean = str(strategy or "").strip().lower()
+    allowed = {
+        "quota_balanced",
+        "balanced",
+        "per_model_round_robin",
+        "round_robin",
+        "least_used",
+        "sticky",
+    }
+    if clean not in allowed:
+        raise ValueError(f"不支持的调度策略: {strategy}")
+    resolved_path = _resolve_config_path(config_path)
+    content = (
+        resolved_path.read_text(encoding="utf-8") if resolved_path.exists() else ""
+    )
+    parsed = yaml.safe_load(content) or {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    rot = parsed.get("rotator")
+    rot_dict = dict(rot) if isinstance(rot, dict) else {}
+    rot_dict["strategy"] = clean
+    parsed["rotator"] = rot_dict
+    resolved_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        resolved_path,
+        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False),
+    )
+    invalidate_config_cache()
+    return clean
     return {}
 
 

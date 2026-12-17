@@ -1,0 +1,530 @@
+"""FastAPI router wiring Egg-Relay-ZY Community Portal, Discord OAuth2, and Admin APIs."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable
+from urllib.parse import quote
+
+import httpx
+from fastapi import APIRouter, File, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+from . import backup_mgr, discord_auth, mihomo_mgr, vps_monitor
+from .admin_zy_ui import ADMIN_ZY_HTML
+from .db import UNLIMITED, get_store
+from .portal_ui import PORTAL_HTML
+from .time_utils import seconds_until_pt_midnight
+
+
+def build_zy_router(
+    *,
+    get_http_client: Callable[[], httpx.AsyncClient | None],
+    require_admin_api: Callable[[Request], Response | None],
+    admin_cookie_ok: Callable[[Request], bool],
+    get_admin_csrf: Callable[[Request], str],
+    get_upstream_url: Callable[[], str],
+    get_upstream_admin_token: Callable[[], str],
+    is_https_request: Callable[[Request], bool],
+) -> APIRouter:
+    router = APIRouter()
+
+    def _public_origin(request: Request) -> str:
+        store = get_store()
+        configured = store.get_setting("public_base_url", "").strip().rstrip("/")
+        if configured:
+            return configured
+        proto = "https" if is_https_request(request) else request.url.scheme
+        host = request.headers.get("host") or request.url.netloc
+        return f"{proto}://{host}".rstrip("/")
+
+    def _redirect_uri(request: Request) -> str:
+        store = get_store()
+        cfg = store.get_setting("discord_redirect_uri", "").strip()
+        if cfg:
+            return cfg
+        return f"{_public_origin(request)}/auth/discord/callback"
+
+    async def _fetch_upstream_matrix() -> dict[str, Any] | None:
+        client = get_http_client()
+        if client is None:
+            return None
+        hdrs: dict[str, str] = {"X-Relay-Source": "egg-relay-zy"}
+        tok = get_upstream_admin_token()
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        try:
+            r = await client.get(
+                f"{get_upstream_url().rstrip('/')}/rotation/matrix",
+                headers=hdrs,
+                timeout=3.5,
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        return None
+
+    # ==================================================================
+    # 1. Public Community Charity Portal & Discord OAuth2
+    # ==================================================================
+
+    @router.get("/", response_class=HTMLResponse)
+    @router.get("/portal", response_class=HTMLResponse)
+    async def portal_home(request: Request) -> Response:
+        return HTMLResponse(PORTAL_HTML)
+
+    @router.get("/api/portal/status")
+    async def portal_status(request: Request) -> Any:
+        store = get_store()
+        buckets = store.list_buckets()
+        matrix = await _fetch_upstream_matrix()
+        pool_totals = (matrix or {}).get("pool_totals") or {}
+
+        out_buckets = []
+        for b in buckets:
+            if not b.get("enabled", True):
+                continue
+            bid = b["id"]
+            patterns = [p.lower() for p in (b.get("match_patterns") or [])]
+            # Aggregate sanitized upstream availability across models matching this bucket
+            lim_sum = 0
+            rem_sum = 0
+            avail_accs = 0
+            for m_name, pt in pool_totals.items():
+                ml = str(m_name).lower()
+                if any(pat in ml for pat in patterns) or bid.lower() in ml:
+                    lim_sum += int(pt.get("limit") or 0)
+                    rem_sum += int(pt.get("remaining") or 0)
+                    avail_accs = max(avail_accs, int(pt.get("available_accounts") or 0))
+            if matrix is None:
+                health = "ok"
+                rem_pct = None
+            elif avail_accs <= 0:
+                health = "down"
+                rem_pct = 0
+            else:
+                rem_pct = round((rem_sum / max(1, lim_sum)) * 100.0, 1) if lim_sum > 0 else 100.0
+                health = "ok" if rem_pct >= 20 else "busy"
+
+            out_buckets.append(
+                {
+                    "id": bid,
+                    "display_name": b["display_name"],
+                    "default_daily_limit": b["default_daily_limit"],
+                    "health": health,
+                    "pool_remaining_pct": rem_pct,
+                }
+            )
+
+        return {
+            "site_title": store.get_setting("site_title", "Egg-Relay-ZY 公益发鸡蛋站"),
+            "site_announcement": store.get_setting("site_announcement", ""),
+            "discord_guild_name": store.get_setting("discord_guild_name", "类脑服务器"),
+            "discord_guild_invite_url": store.get_setting("discord_guild_invite_url", ""),
+            "public_base_url": _public_origin(request),
+            "seconds_until_reset": seconds_until_pt_midnight(),
+            "buckets": out_buckets,
+        }
+
+    @router.get("/api/portal/me")
+    async def portal_me(request: Request) -> Any:
+        did = discord_auth.parse_portal_session(
+            request.cookies.get(discord_auth.PORTAL_COOKIE_NAME)
+        )
+        if not did:
+            return {"logged_in": False}
+        store = get_store()
+        user = store.get_discord_user(did)
+        if not user:
+            return {"logged_in": False}
+        keys = [k for k in store.list_keys() if k.get("owner_type") == "discord" and k.get("discord_id") == did]
+        if not keys:
+            user, key_row = store.issue_or_get_discord_key(
+                discord_id=did,
+                username=user["username"],
+                global_name=user["global_name"],
+                avatar=user["avatar"],
+                guild_id=user["guild_id"],
+            )
+        else:
+            key_row = keys[0]
+        return {
+            "logged_in": True,
+            "user": {
+                "discord_id": user["discord_id"],
+                "username": user["username"],
+                "global_name": user["global_name"],
+                "tier_id": user["tier_id"],
+                "is_banned": user["is_banned"],
+            },
+            "key": {
+                "key_value": key_row["key_value"],
+                "key_preview": key_row["key_preview"],
+                "enabled": key_row["enabled"],
+                "save_payload": key_row["save_payload"],
+            },
+            "quota": store.get_quota_snapshot_for_key(key_row),
+        }
+
+    @router.post("/api/portal/rotate-key")
+    async def portal_rotate_key(request: Request) -> Any:
+        did = discord_auth.parse_portal_session(
+            request.cookies.get(discord_auth.PORTAL_COOKIE_NAME)
+        )
+        if not did:
+            return JSONResponse({"ok": False, "message": "请先登录 Discord"}, status_code=401)
+        store = get_store()
+        user = store.get_discord_user(did)
+        if not user or user.get("is_banned"):
+            return JSONResponse({"ok": False, "message": "账号状态异常，无法重置"}, status_code=403)
+        new_key = store.rotate_discord_key(did)
+        if not new_key:
+            return JSONResponse({"ok": False, "message": "未找到绑定的密钥"}, status_code=404)
+        return {
+            "ok": True,
+            "key": {
+                "key_value": new_key["key_value"],
+                "key_preview": new_key["key_preview"],
+            },
+        }
+
+    @router.post("/api/portal/lookup-key")
+    async def portal_lookup_key(request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        raw_key = str((body or {}).get("key") or "").strip()
+        if not raw_key:
+            return JSONResponse({"ok": False, "message": "请输入 API Key"}, status_code=400)
+        store = get_store()
+        krow = store.get_key_by_value(raw_key)
+        if not krow:
+            return JSONResponse({"ok": False, "message": "未找到该 API Key"}, status_code=404)
+        return {
+            "ok": True,
+            "name": krow["name"],
+            "quota": store.get_quota_snapshot_for_key(krow),
+        }
+
+    @router.get("/auth/discord/login")
+    async def discord_login(request: Request) -> Response:
+        store = get_store()
+        client_id = store.get_setting("discord_client_id", "").strip()
+        if not client_id:
+            msg = quote("管理员尚未配置 Discord OAuth2 应用，请联系管理员在后台设置。")
+            return RedirectResponse(url=f"/portal?error={msg}", status_code=302)
+        state = discord_auth.issue_oauth_state()
+        url = discord_auth.build_discord_authorize_url(
+            client_id=client_id,
+            redirect_uri=_redirect_uri(request),
+            state=state,
+        )
+        return RedirectResponse(url=url, status_code=302)
+
+    @router.get("/auth/discord/callback")
+    async def discord_callback(request: Request, code: str = "", state: str = "", error: str = "") -> Response:
+        if error:
+            return RedirectResponse(url=f"/portal?error={quote('Discord 授权已取消: ' + error)}", status_code=302)
+        if not code or not discord_auth.verify_oauth_state(state):
+            return RedirectResponse(url=f"/portal?error={quote('登录状态已失效，请重新点击 Discord 登录。')}", status_code=302)
+        client = get_http_client()
+        if client is None:
+            return RedirectResponse(url=f"/portal?error={quote('网关尚未初始化完成，请稍后重试。')}", status_code=302)
+        store = get_store()
+        ok, msg, user, _key = await discord_auth.complete_discord_oauth(
+            client=client,
+            store=store,
+            code=code,
+            redirect_uri=_redirect_uri(request),
+        )
+        if not ok or user is None:
+            return RedirectResponse(url=f"/portal?error={quote(msg)}", status_code=302)
+        session_val = discord_auth.issue_portal_session(user["discord_id"])
+        resp = RedirectResponse(url="/portal", status_code=302)
+        resp.set_cookie(
+            key=discord_auth.PORTAL_COOKIE_NAME,
+            value=session_val,
+            max_age=86400 * 7,
+            httponly=True,
+            samesite="lax",
+            secure=is_https_request(request),
+        )
+        return resp
+
+    @router.post("/auth/discord/logout")
+    async def discord_logout() -> Response:
+        resp = RedirectResponse(url="/portal", status_code=302)
+        resp.delete_cookie(discord_auth.PORTAL_COOKIE_NAME)
+        return resp
+
+    # ==================================================================
+    # 2. Unified Egg-Relay-ZY Admin Console & APIs
+    # ==================================================================
+
+    @router.get("/admin/zy", response_class=HTMLResponse)
+    async def admin_zy_page(request: Request) -> Response:
+        if not admin_cookie_ok(request):
+            return RedirectResponse(url="/login", status_code=302)
+        return HTMLResponse(ADMIN_ZY_HTML)
+
+    @router.get("/__zy/admin/csrf")
+    async def admin_csrf(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        return {"csrf": get_admin_csrf(request)}
+
+    @router.get("/__zy/admin/overview")
+    async def admin_overview(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        store = get_store()
+        services = (
+            await vps_monitor.check_services_health(
+                client,
+                upstream_url=get_upstream_url(),
+                mihomo_api_url=mihomo_mgr.mihomo_controller_url(),
+            )
+            if client is not None
+            else {}
+        )
+        matrix = await _fetch_upstream_matrix()
+        return {
+            "vps": vps_monitor.get_vps_metrics(),
+            "services": services,
+            "summary": store.get_dashboard_summary(),
+            "matrix": matrix,
+        }
+
+    @router.post("/__zy/admin/rotator/strategy")
+    async def admin_set_rotator_strategy(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        hdrs: dict[str, str] = {"X-Relay-Source": "egg-relay-zy"}
+        tok = get_upstream_admin_token()
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        try:
+            r = await client.post(
+                f"{get_upstream_url().rstrip('/')}/rotation/strategy",
+                headers=hdrs,
+                json={"strategy": body.get("strategy")},
+                timeout=5.0,
+            )
+            return JSONResponse(r.json(), status_code=r.status_code)
+        except Exception as exc:
+            return JSONResponse({"detail": f"无法连接上游: {exc}"}, status_code=502)
+
+    @router.get("/__zy/admin/keys-overview")
+    async def admin_keys_overview(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        store = get_store()
+        return {
+            "buckets": store.list_buckets(),
+            "tiers": store.list_tiers(),
+            "discord_users": store.list_discord_users(),
+            "keys": store.list_keys(),
+        }
+
+    @router.post("/__zy/admin/buckets")
+    async def admin_upsert_bucket(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        body = await request.json()
+        b = get_store().upsert_bucket(
+            str(body.get("id") or "").strip(),
+            display_name=body.get("display_name"),
+            match_patterns=body.get("match_patterns"),
+            default_daily_limit=body.get("default_daily_limit"),
+            enabled=body.get("enabled", True),
+        )
+        return {"ok": True, "bucket": b}
+
+    @router.post("/__zy/admin/keys")
+    async def admin_create_key(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        body = await request.json()
+        exp_hours = body.get("expires_in_hours")
+        expires_at = (time.time() + float(exp_hours) * 3600.0) if exp_hours else None
+        k = get_store().create_manual_key(
+            name=str(body.get("name") or "friend"),
+            expires_at=expires_at,
+            total_limit=int(body.get("total_limit", UNLIMITED)),
+            daily_total_override=body.get("daily_total_override"),
+            bucket_limits_override=body.get("bucket_limits_override"),
+            rpm_override=body.get("rpm_override"),
+            allowed_models=body.get("allowed_models") or [],
+            allowed_account_tiers=body.get("allowed_account_tiers") or [],
+            save_payload=bool(body.get("save_payload", False)),
+        )
+        return {"ok": True, "key": k}
+
+    @router.patch("/__zy/admin/keys/{key_row_id}")
+    async def admin_patch_key(request: Request, key_row_id: int) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        body = await request.json()
+        updated = get_store().update_key(key_row_id, body or {})
+        if not updated:
+            return JSONResponse({"detail": "Key 不存在"}, status_code=404)
+        return {"ok": True, "key": updated}
+
+    @router.delete("/__zy/admin/keys/{key_row_id}")
+    async def admin_delete_key(request: Request, key_row_id: int) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        ok = get_store().delete_key(key_row_id)
+        if not ok:
+            return JSONResponse({"detail": "Key 不存在"}, status_code=404)
+        return {"ok": True}
+
+    @router.patch("/__zy/admin/discord-users/{discord_id}")
+    async def admin_patch_discord_user(request: Request, discord_id: str) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        body = await request.json()
+        updated = get_store().update_discord_user(discord_id, body or {})
+        if not updated:
+            return JSONResponse({"detail": "用户不存在"}, status_code=404)
+        return {"ok": True, "user": updated}
+
+    @router.get("/__zy/admin/logs")
+    async def admin_logs(request: Request, limit: int = 120, search: str = "") -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        items = get_store().query_logs(search=search or None, limit=limit, include_payload=False)
+        return {"items": items}
+
+    @router.get("/__zy/admin/settings")
+    async def admin_get_settings(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        return get_store().get_all_settings(mask_secrets=True)
+
+    @router.post("/__zy/admin/settings")
+    async def admin_set_settings(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        body = await request.json()
+        get_store().set_settings(body or {})
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ Mihomo Clash APIs
+
+    @router.get("/__zy/admin/mihomo/status")
+    async def admin_mihomo_status(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        return await mihomo_mgr.get_mihomo_status(client)
+
+    @router.post("/__zy/admin/mihomo/subscribe")
+    async def admin_mihomo_subscribe(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        url = str((body or {}).get("url") or "").strip()
+        try:
+            res = await mihomo_mgr.import_subscription(client, url)
+            get_store().set_settings({"mihomo_subscription_url": url})
+            return res
+        except Exception as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.post("/__zy/admin/mihomo/select")
+    async def admin_mihomo_select(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        name = str((body or {}).get("name") or "").strip()
+        ok, msg = await mihomo_mgr.select_mihomo_node(client, name)
+        if ok:
+            get_store().set_settings({"mihomo_selected_node": name})
+        return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+    @router.post("/__zy/admin/mihomo/test-delay")
+    async def admin_mihomo_test_delay(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        delays = await mihomo_mgr.test_nodes_delay(client)
+        return {"ok": True, "delays": delays}
+
+    # ------------------------------------------------------------------ Ops & Migration Backup
+
+    @router.get("/__zy/admin/ops/logs")
+    async def admin_ops_logs(request: Request, component: str = "gateway", lines: int = 120) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        return {"component": component, "content": vps_monitor.tail_component_log(component, lines=lines)}
+
+    @router.post("/__zy/admin/ops/restart")
+    async def admin_ops_restart(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        body = await request.json()
+        ok, msg = vps_monitor.restart_systemd_service(str((body or {}).get("component") or ""))
+        return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+    @router.get("/__zy/admin/backup/export")
+    async def admin_backup_export(request: Request) -> Response:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        data = backup_mgr.export_migration_tar_bytes(get_store())
+        fname = f"egg-relay-zy-migration-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+        return Response(
+            content=data,
+            media_type="application/gzip",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    @router.post("/__zy/admin/backup/import")
+    async def admin_backup_import(request: Request, file: UploadFile = File(...)) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        raw = await file.read()
+        try:
+            res = backup_mgr.import_migration_tar_bytes(raw)
+            return res
+        except Exception as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    return router

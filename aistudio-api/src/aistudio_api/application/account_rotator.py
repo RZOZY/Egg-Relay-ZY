@@ -1022,7 +1022,62 @@ class AccountRotator:
             )
 
             cfg = get_configured_rotator_settings()
-            if str(cfg.get("strategy") or "sticky").strip().lower() in {
+            strategy = str(cfg.get("strategy") or "quota_balanced").strip().lower()
+
+            if strategy in {"quota_balanced", "balanced"}:
+                from aistudio_api.infrastructure.gateway.model_defaults import (
+                    resolve_tier_quota_limits,
+                )
+
+                def _balanced_key(item: tuple[AccountMeta, AccountStats]) -> tuple[float, float, int, str]:
+                    acc, st = item
+                    m_st = st.get_model_daily(model)
+                    lim = resolve_tier_quota_limits(acc.tier, model)
+                    req_ratio = m_st.requests / max(1, lim.daily_limit)
+                    tok_ratio = (
+                        (m_st.total_tokens / lim.daily_token_limit)
+                        if lim.daily_token_limit and lim.daily_token_limit > 0
+                        else 0.0
+                    )
+                    used_ratio = max(req_ratio, tok_ratio)
+                    penalty = (
+                        (0.50 if m_st.drip_mode else 0.0)
+                        + (st.auth_errors * 0.20)
+                        + (m_st.errors * 0.05)
+                    )
+                    return (
+                        round(used_ratio + penalty, 6),
+                        float(m_st.last_used),
+                        int(m_st.requests),
+                        acc.id,
+                    )
+
+                best_account, _ = min(valid_candidates, key=_balanced_key)
+                if current_account_id and best_account.id != current_account_id:
+                    logger.info(
+                        "按模型额度比例均衡调度: %s -> %s (tier=%s), model=%s",
+                        current_account_id,
+                        best_account.id,
+                        best_account.tier,
+                        model,
+                    )
+                return best_account
+
+            if strategy in {"least_used", "least_used_per_model"}:
+                def _least_used_key(item: tuple[AccountMeta, AccountStats]) -> tuple[int, int, float, str]:
+                    acc, st = item
+                    m_st = st.get_model_daily(model)
+                    return (
+                        1 if m_st.drip_mode else 0,
+                        int(m_st.requests),
+                        float(m_st.last_used),
+                        acc.id,
+                    )
+
+                best_account, _ = min(valid_candidates, key=_least_used_key)
+                return best_account
+
+            if strategy in {
                 "round_robin",
                 "round-robin",
                 "rr",
@@ -1118,6 +1173,101 @@ class AccountRotator:
     def get_all_model_cursors(self) -> dict[str, str]:
         """返回 {模型: 下次该用的账号 id}，供控制台展示。"""
         return dict(self._model_cursor)
+
+    def get_quota_matrix(self, models: list[str] | None = None) -> dict[str, object]:
+        """生成「账号 × 模型」实时配额效用矩阵，直观监控各账号不同模型是否均衡消耗。"""
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_rotator_settings,
+            resolve_tier_quota_limits,
+        )
+
+        rot_cfg = get_configured_rotator_settings()
+        strategy = str(rot_cfg.get("strategy") or "quota_balanced").strip().lower()
+        current_la = get_pacific_date_key()
+        now = time.time()
+
+        default_models = [
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+        ]
+        observed: list[str] = list(models) if models else list(default_models)
+        seen_models = {normalize_model_key(m) or m for m in observed}
+        for acc in self._store.list_accounts():
+            st = self._stats.get(acc.id)
+            if not st:
+                continue
+            st._check_date_reset(current_la)
+            for mk in st.daily_models:
+                if mk not in seen_models:
+                    observed.append(mk)
+                    seen_models.add(mk)
+
+        rows: list[dict[str, object]] = []
+        pool_totals: dict[str, dict[str, object]] = {
+            m: {"used": 0, "limit": 0, "remaining": 0, "available_accounts": 0, "cooling_accounts": 0}
+            for m in observed
+        }
+
+        for acc in self._store.list_accounts():
+            st = self._stats.get(acc.id, AccountStats(account_id=acc.id))
+            st._check_date_reset(current_la)
+            tier_str = getattr(acc, "tier", "Free") or "Free"
+            cells: dict[str, dict[str, object]] = {}
+            for m in observed:
+                norm_m = normalize_model_key(m) or m
+                m_st = st.daily_models.get(norm_m)
+                lim = resolve_tier_quota_limits(tier_str, norm_m)
+                used = int(m_st.requests) if m_st else 0
+                daily_lim = max(1, int(lim.daily_limit))
+                rem = max(0, daily_lim - used)
+                rem_pct = round((rem / daily_lim) * 100.0, 1)
+                cd_rem = (
+                    max(0, int(m_st.cooldown_until - now))
+                    if m_st and m_st.cooldown_until > now
+                    else 0
+                )
+                acc_avail = bool(acc.enabled and not st.session_expired and st.restricted_until <= now and cd_rem == 0)
+                cells[m] = {
+                    "used": used,
+                    "limit": daily_lim,
+                    "remaining": rem,
+                    "remaining_pct": rem_pct,
+                    "cooldown_remaining": cd_rem,
+                    "drip_mode": bool(m_st.drip_mode) if m_st else False,
+                    "available": acc_avail,
+                }
+                if acc.enabled and not st.session_expired:
+                    pt = pool_totals[m]
+                    pt["used"] = int(pt["used"]) + used
+                    pt["limit"] = int(pt["limit"]) + daily_lim
+                    pt["remaining"] = int(pt["remaining"]) + (rem if cd_rem == 0 else 0)
+                    if cd_rem == 0 and st.restricted_until <= now:
+                        pt["available_accounts"] = int(pt["available_accounts"]) + 1
+                    else:
+                        pt["cooling_accounts"] = int(pt["cooling_accounts"]) + 1
+
+            rows.append(
+                {
+                    "account_id": acc.id,
+                    "name": acc.name or acc.email or acc.id,
+                    "tier": tier_str,
+                    "enabled": bool(acc.enabled),
+                    "session_expired": bool(st.session_expired),
+                    "restricted_remaining": max(0, int(st.restricted_until - now))
+                    if st.restricted_until > now
+                    else 0,
+                    "models": cells,
+                }
+            )
+
+        return {
+            "strategy": strategy,
+            "pt_date": current_la,
+            "models": observed,
+            "accounts": rows,
+            "pool_totals": pool_totals,
+        }
 
     def record_success(
         self,

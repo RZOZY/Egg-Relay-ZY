@@ -5,8 +5,8 @@ logging:
   dump_to_file: false
   dump_dir: dumps
 rotator:
-  max_retries: 2
-  strategy: round_robin
+  max_retries: 3
+  strategy: quota_balanced
   stickiness_bonus: 400
   stickiness_threshold: 0.8
   drip_penalty: 500

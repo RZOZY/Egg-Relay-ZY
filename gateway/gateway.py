@@ -59,6 +59,8 @@ from fastapi.responses import (
 
 _GATEWAY_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _GATEWAY_DIR.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_GATEWAY_DIR) not in sys.path:
     sys.path.insert(0, str(_GATEWAY_DIR))
 
@@ -75,6 +77,9 @@ import cache_store
 import log_store
 import quota_store
 import token_store
+from gateway.zy import db as zy_db
+from gateway.zy.buckets import is_model_allowed as zy_is_model_allowed
+from urllib.parse import parse_qsl, urlencode
 SEGMENTED_PREFIX = "流式扛截断-"
 
 UPSTREAM = os.getenv("GATEWAY_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
@@ -243,6 +248,8 @@ async def _startup() -> None:
     print("[gateway] quota loaded: %d keys" % qloaded, flush=True)
     tloaded = token_store.load()
     print("[gateway] tokens loaded: %d keys" % tloaded, flush=True)
+    zy_db.get_store()
+    print("[gateway] zy SQLite store initialized", flush=True)
     topped = _ensure_admin_unlimited_quota()
     if topped:
         print("[gateway] admin quota topped up: %d user(s)" % topped, flush=True)
@@ -274,7 +281,13 @@ def _back_headers(resp: httpx.Response) -> dict[str, str]:
 def _target(path: str, request: Request) -> str:
     url = f"{UPSTREAM}/{path}"
     if request.url.query:
-        url += "?" + request.url.query
+        pairs = [
+            (k, v)
+            for k, v in parse_qsl(request.url.query, keep_blank_values=True)
+            if k.lower() != "key"
+        ]
+        if pairs:
+            url += "?" + urlencode(pairs)
     return url
 
 
@@ -282,7 +295,41 @@ def _api_key(request: Request) -> str:
     auth = request.headers.get("authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
+    for hdr in ("x-api-key", "x-goog-api-key"):
+        val = (request.headers.get(hdr) or "").strip()
+        if val:
+            return val
+    qkey = (request.query_params.get("key") or "").strip()
+    if qkey:
+        return qkey
     return ""
+
+
+_GEMINI_GEN_RE = re.compile(
+    r"^v1beta/models/([^/:]+):(generateContent|streamGenerateContent)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_gemini_route(normalized: str) -> tuple[bool, bool, str]:
+    """Return (is_gemini_gen, is_gemini_stream, model_name) for /v1beta/models/{m}:*."""
+    m = _GEMINI_GEN_RE.match(normalized)
+    if not m:
+        return False, False, ""
+    model_name = m.group(1).strip()
+    action = m.group(2).lower()
+    return True, action == "streamgeneratecontent", model_name
+
+
+def _verify_any_key(api_key: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return (zy_key_row, legacy_token_row). Prefers ZyStore SQLite keys."""
+    if not api_key:
+        return None, None
+    zkey = zy_db.get_store().get_key_by_value(api_key)
+    if zkey is not None:
+        return zkey, None
+    ltok = token_store.verify(api_key)
+    return None, ltok
 
 
 def _model_of(body: bytes) -> str:
@@ -368,8 +415,13 @@ def _quick_guard(
         return None
     if normalized.startswith("portal-"):
         return None
-    if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
-        return _slug_reject("该地址只提供 /v1 API 服务。")
+    _pub_allowed = (
+        normalized in ("", "portal", "my", "__gateway/my-quota")
+        or normalized.startswith(("v1/", "v1beta/", "auth/discord/", "api/portal/"))
+        or normalized in ("v1", "v1beta")
+    )
+    if method != "OPTIONS" and not _pub_allowed:
+        return _slug_reject("该地址只提供公益门户与 API 服务。")
     return None
 
 
@@ -713,7 +765,17 @@ async def list_models(request: Request) -> Response:
         return _quick
 
     _key = _api_key(request)
-    if not token_store.verify(_key):
+    _zkey, _ltok = _verify_any_key(_key)
+    _zpolicy: dict[str, Any] | None = None
+    if _zkey is not None:
+        if not _zkey.get("enabled", True):
+            return _oa_error(403, "该 API 密钥已被停用", "key_disabled")
+        if _zkey.get("expires_at") is not None and time.time() >= float(_zkey["expires_at"]):
+            return _oa_error(403, "该 API 密钥已过期", "key_expired")
+        _zpolicy = zy_db.get_store().resolve_effective_policy(_zkey)
+        if _zpolicy.get("is_banned"):
+            return _oa_error(403, "你的社区账号已被限制使用公益站", "account_banned")
+    elif not _ltok:
         return _oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
 
     url = _target("v1/models", request)
@@ -753,6 +815,16 @@ async def list_models(request: Request) -> Response:
     real_ids = [str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")]
     _MODELS_CACHE["at"] = time.time()
     _MODELS_CACHE["ids"] = real_ids
+
+    if _zpolicy is not None and _zpolicy.get("allowed_models"):
+        _zbuckets = _zpolicy.get("buckets")
+        items = [
+            m
+            for m in items
+            if isinstance(m, dict)
+            and zy_is_model_allowed(str(m.get("id") or ""), _zpolicy["allowed_models"], _zbuckets)
+        ]
+        data["data"] = items
 
     existing = set(real_ids)
     extra = []
@@ -2730,6 +2802,17 @@ async def native_admin_page(request: Request) -> Response:
         return JSONResponse({"error": "not found"}, status_code=404)
     if not _admin_cookie_ok(request):
         return RedirectResponse(url="/login", status_code=302)
+    from gateway.zy.admin_zy_ui import ADMIN_ZY_HTML
+
+    return HTMLResponse(ADMIN_ZY_HTML, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/admin-legacy")
+async def legacy_admin_page(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return RedirectResponse(url="/login", status_code=302)
     return HTMLResponse(admin_ui.ADMIN_HTML, headers={"Cache-Control": "no-store"})
 
 
@@ -3547,6 +3630,24 @@ async def upstream_subpath_proxy(request: Request, subpath: str) -> Response:
     return await _handle_upstream_console(request, subpath)
 
 
+# ------------------------------------------------------------------ Egg-Relay-ZY 公益门户与超级管理路由
+
+
+from gateway.zy.routes import build_zy_router as _build_zy_router
+
+app.include_router(
+    _build_zy_router(
+        get_http_client=lambda: _client,
+        require_admin_api=_require_admin_api,
+        admin_cookie_ok=_admin_cookie_ok,
+        get_admin_csrf=lambda req: _extract_cookie(req, _ADMIN_CSRF_COOKIE),
+        get_upstream_url=lambda: UPSTREAM,
+        get_upstream_admin_token=_upstream_admin_token,
+        is_https_request=_is_https_request,
+    )
+)
+
+
 # ------------------------------------------------------------------ 主代理
 
 
@@ -3565,32 +3666,43 @@ async def proxy(request: Request, path: str) -> Response:
 
     normalized = path.rstrip("/")
     is_chat = normalized.endswith("v1/chat/completions")
+    is_gemini_gen, is_gemini_stream, gemini_model = _parse_gemini_route(normalized)
+    is_gen_call = is_chat or is_gemini_gen
 
-    # ---------- 朋友子域名：校验当天 slug + 只放行 /v1 ----------
+    # ---------- 朋友子域名：校验当天 slug + 放行 /v1, /v1beta 与公益门户 ----------
     host = _host_of(request)
     slug = _slug_of(host)
     if slug and slug != ADMIN_SLUG:
         allowed = _allowed_slug()
         if allowed and slug != allowed:
             return _slug_reject("该地址已失效，请向管理员获取最新地址。")
-        if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
-            return _slug_reject("该地址只提供 /v1 API 服务。")
+        _slug_ok = (
+            normalized in ("", "portal", "my", "__gateway/my-quota")
+            or normalized.startswith(("v1/", "v1beta/", "auth/discord/", "api/portal/"))
+            or normalized in ("v1", "v1beta")
+        )
+        if method != "OPTIONS" and not _slug_ok:
+            return _slug_reject("该地址只提供公益门户与 API 服务。")
 
-    # ---------- 临时域名（*.trycloudflare.com）：只认当前那一个，且只放行 /v1 ----------
+    # ---------- 临时域名（*.trycloudflare.com）：只认当前那一个 ----------
     reject = _quick_guard(host, method, normalized, request)
     if reject is not None:
         return reject
 
     # ---------- 严格屏蔽未授权 /api/*、/config、/api-keys 等内部路径 ----------
-    is_v1_route = normalized == "v1" or normalized.startswith("v1/") or is_chat
-    if not is_v1_route:
+    is_api_route = (
+        normalized in ("v1", "v1beta")
+        or normalized.startswith(("v1/", "v1beta/"))
+        or is_gen_call
+    )
+    if not is_api_route:
         if _is_admin_entry(request) and method in ("GET", "HEAD") and normalized == "":
             if _admin_cookie_ok(request):
                 return RedirectResponse(url="/admin", status_code=302)
             return RedirectResponse(url="/login", status_code=302)
         return JSONResponse({"error": "not found"}, status_code=404)
 
-    wants_stream = False
+    wants_stream = is_gemini_stream
     if is_chat and body:
         try:
             parsed = json.loads(body)
@@ -3608,20 +3720,35 @@ async def proxy(request: Request, path: str) -> Response:
         body = _ensure_stream_usage(body)
 
     api_key = _api_key(request)
+    _zkey: dict[str, Any] | None = None
     _verified_tok: dict[str, Any] | None = None
-    if method != "OPTIONS" and (normalized.startswith("v1/") or is_chat):
-        _verified_tok = token_store.verify(api_key)
-        if not _verified_tok:
+    if method != "OPTIONS" and is_api_route:
+        _zkey, _verified_tok = _verify_any_key(api_key)
+        if _zkey is None and _verified_tok is None:
             return _oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
 
-    if is_chat and body and _verified_tok is not None and not _verified_tok.get("allow_web_search", True):
+    _allow_search = (
+        bool(_zkey.get("allow_web_search", True))
+        if _zkey is not None
+        else (bool(_verified_tok.get("allow_web_search", True)) if _verified_tok is not None else True)
+    )
+    if is_gen_call and body and not _allow_search:
         body = _strip_search_tools_from_body(body)
 
     headers = _upstream_headers(headers)
-    model = _model_of(body) if is_chat else ""
+    model = (_model_of(body) if is_chat else gemini_model) if is_gen_call else ""
+    protocol_name = "gemini" if is_gemini_gen else "openai"
 
-    # ---------- 非 chat 路径：纯透传 ----------
-    if not is_chat:
+    # ---------- 非对话生成路径（如 GET /v1beta/models 等）：纯透传 ----------
+    if not is_gen_call:
+        if _zkey is not None:
+            if not _zkey.get("enabled", True):
+                return _oa_error(403, "该 API 密钥已被停用", "key_disabled")
+            if _zkey.get("expires_at") is not None and time.time() >= float(_zkey["expires_at"]):
+                return _oa_error(403, "该 API 密钥已过期", "key_expired")
+            _zp = zy_db.get_store().resolve_effective_policy(_zkey)
+            if _zp.get("is_banned"):
+                return _oa_error(403, "你的社区账号已被限制使用公益站", "account_banned")
         _stats["passthrough"] += 1
         try:
             resp = await _client.request(method, url, headers=headers, content=body)
@@ -3635,11 +3762,14 @@ async def proxy(request: Request, path: str) -> Response:
         )
 
     _t0 = time.time()
-    _kid, _kname = _key_label(api_key) if api_key else ("anonymous", "")
+    if _zkey is not None:
+        _kid, _kname = str(_zkey["key_id"]), str(_zkey["name"])
+    else:
+        _kid, _kname = _key_label(api_key) if api_key else ("anonymous", "")
 
     # ---------- 虚拟模型：查询额度（不消耗配额，不打上游） ----------
     if is_chat and model == "查询额度":
-        q_resp = await _serve_quota_query_model(api_key, _verified_tok, wants_stream)
+        q_resp = await _serve_quota_query_model(api_key, _verified_tok or _zkey, wants_stream)
         log_store.record(
             key_id=_kid, key_name=_kname, model=model,
             status=200, duration_ms=(time.time() - _t0) * 1000,
@@ -3662,7 +3792,7 @@ async def proxy(request: Request, path: str) -> Response:
             return cached_resp
 
     # ---------- 缓存重放（显式 arm，一次性；不占配额，必须在配额检查之前） ----------
-    if not wants_stream:
+    if is_chat and not wants_stream:
         replay = cache_store.take(api_key, model)
         if replay:
             _stats["cache_replay"] += 1
@@ -3674,7 +3804,7 @@ async def proxy(request: Request, path: str) -> Response:
             return _cache_replay_response(model, replay)
 
     # ---------- 模型连续报错熔断冷却检查 ----------
-    if is_chat and model:
+    if is_gen_call and model:
         rem_cd = _model_cooldown_remaining(model)
         if rem_cd > 0:
             cd_msg = (
@@ -3694,8 +3824,40 @@ async def proxy(request: Request, path: str) -> Response:
                 extra_headers={"Retry-After": str(rem_cd)},
             )
 
-    # ---------- 模型次数配额（缓存回放不占配额） ----------
-    if is_chat and model:
+    # ---------- Egg-Relay-ZY 分 Key 权限 / RPM / 模型桶配额并发预占 ----------
+    zy_res: zy_db.QuotaReservation | None = None
+    if _zkey is not None and is_gen_call and model:
+        dec = zy_db.get_store().acquire_quota_slot(api_key, model)
+        if not dec.allowed:
+            extra_hdrs: dict[str, str] = {}
+            if dec.retry_after > 0:
+                extra_hdrs["Retry-After"] = str(dec.retry_after)
+            if dec.limit != zy_db.UNLIMITED:
+                extra_hdrs["X-Gateway-Quota-Used"] = str(dec.used)
+                extra_hdrs["X-Gateway-Quota-Limit"] = str(dec.limit)
+            zy_db.get_store().record_log(
+                key_id=_kid,
+                key_name=_kname,
+                discord_id=_zkey.get("discord_id"),
+                protocol=protocol_name,
+                model=model,
+                bucket_id=dec.bucket_id,
+                status_code=dec.status_code,
+                duration_ms=(time.time() - _t0) * 1000,
+                is_stream=wants_stream,
+                error_type=dec.error_type,
+                error_message=dec.message,
+                save_payload=False,
+            )
+            return _oa_error(
+                dec.status_code,
+                dec.message,
+                dec.error_type or "rate_limit_error",
+                extra_headers=extra_hdrs or None,
+            )
+        zy_res = dec.reservation
+    elif is_gen_call and model:
+        # 兼容旧版 token_store 配额检查
         allowed, used, quota = quota_store.check(api_key, model)
         if not allowed:
             log_store.record(
@@ -3718,6 +3880,7 @@ async def proxy(request: Request, path: str) -> Response:
         return StreamingResponse(
             _sse_with_ping(
                 method, url, headers, body, api_key, model, _kid, _kname, _t0,
+                zy_res=zy_res, protocol_name=protocol_name,
             ),
             media_type="text/event-stream",
             headers={
@@ -3736,6 +3899,7 @@ async def proxy(request: Request, path: str) -> Response:
         return StreamingResponse(
             _newline_keepalive(
                 task, api_key, model, body, _kid, _kname, _t0,
+                zy_res=zy_res, protocol_name=protocol_name,
             ),
             media_type="application/json",
             headers={
@@ -3744,23 +3908,49 @@ async def proxy(request: Request, path: str) -> Response:
                 "X-Gateway-Mode": "newline-keepalive",
             },
         )
-    except Exception:
+    except Exception as exc:
         if not task.done():
             task.cancel()
-        raise
+        if zy_res is not None:
+            zy_db.get_store().release_quota_slot(zy_res, record_error=True)
+            zy_db.get_store().record_log(
+                key_id=_kid, key_name=_kname, discord_id=zy_res.discord_id,
+                protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
+                status_code=502, duration_ms=(time.time() - _t0) * 1000,
+                error_type="upstream_error", error_message=str(exc)[:200],
+                save_payload=False,
+            )
+        return _oa_error(502, f"网关连接上游失败，请稍后重试（{str(exc)[:100]}）", "api_error")
 
     out_body = resp.content
-    usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out_body)
-    if is_chat and resp.status_code >= 400:
+    usage = _save_from_response(
+        api_key, model, resp, body, is_stream=False, content=out_body, zy_res=zy_res,
+    )
+    if is_gen_call and resp.status_code >= 400:
         localized = _localize_error(out_body, resp.status_code)
         if localized is not None:
             out_body = localized
-    if is_chat and model:
+    if is_gen_call and model:
         err_type, err_msg = _error_fields(resp.status_code, resp.content)
         if resp.status_code >= 400:
             _record_model_error(model, resp.status_code)
+            if zy_res is not None:
+                zy_db.get_store().release_quota_slot(zy_res, record_error=True)
         else:
             _record_model_success(model)
+            if zy_res is not None:
+                zy_db.get_store().commit_quota_slot(zy_res)
+        if zy_res is not None:
+            zy_db.get_store().record_log(
+                key_id=_kid, key_name=_kname, discord_id=zy_res.discord_id,
+                protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
+                status_code=resp.status_code, duration_ms=(time.time() - _t0) * 1000,
+                is_stream=False, usage=usage,
+                error_type=err_type, error_message=err_msg,
+                save_payload=zy_res.save_payload,
+                request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
+                response_payload=out_body.decode("utf-8", "ignore") if zy_res.save_payload else None,
+            )
         log_store.record(
             key_id=_kid, key_name=_kname, model=model,
             status=resp.status_code,
@@ -3786,22 +3976,22 @@ async def proxy(request: Request, path: str) -> Response:
 def _save_from_response(
     api_key: str, model: str, resp: httpx.Response, body: bytes, *,
     is_stream: bool, content: bytes | None = None,
+    zy_res: zy_db.QuotaReservation | None = None,
 ) -> dict[str, int] | None:
-    """成功打到上游时记一次用量并存缓存，返回规范化 usage（拿不到返回 None）。
-
-    正文为空（纯 tool_calls、空回复）不写缓存，但 usage 仍然要返回给调用日志。
-    `content` 允许传入解包后的正文（分段模型），缓存与解析都以它为准。
-    """
+    """成功打到上游时记一次用量并按隐私开关存缓存，返回规范化 usage（拿不到返回 None）。"""
     if resp.status_code != 200 or not model:
         return None
-    # 成功打到上游：记一次模型用量
-    quota_store.consume(api_key, model)
+    if zy_res is None:
+        # 旧版 token_store 配额扣次（ZyStore 键在主流程 commit_quota_slot 扣次）
+        quota_store.consume(api_key, model)
     payload = resp.content if content is None else content
     try:
         text, finish, usage = cache_store.extract_reply(payload)
     except Exception:
         return None
-    if text:
+    # 按 Key 隐私隔离：未开启 save_payload 的 ZyStore Key 绝不将用户对话内容落盘缓存
+    allow_cache = True if zy_res is None else bool(zy_res.save_payload)
+    if text and allow_cache:
         try:
             cache_store.save(
                 api_key,
@@ -3824,6 +4014,7 @@ def _save_from_response(
 async def _newline_keepalive(
     task: "asyncio.Task[httpx.Response]", api_key: str, model: str, body: bytes,
     kid: str = "", kname: str = "", t0: float = 0.0, *, segmented: bool = False,
+    zy_res: zy_db.QuotaReservation | None = None, protocol_name: str = "openai",
 ):
     """上游慢时用换行撑住连接，最后一次性补上完整 JSON，并顺手存缓存与日志。"""
     resp: httpx.Response | None = None
@@ -3841,9 +4032,10 @@ async def _newline_keepalive(
                 _stats["ping_sent"] += 1
                 yield b"\n"
         out = resp.content
-        usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out)
+        usage = _save_from_response(
+            api_key, model, resp, body, is_stream=False, content=out, zy_res=zy_res,
+        )
         if resp.status_code >= 400:
-            # 慢路径同样把上游错误对齐 aistudio-api 口径后再回给下游
             localized = _localize_error(out, resp.status_code)
             if localized is not None:
                 out = localized
@@ -3884,6 +4076,20 @@ async def _newline_keepalive(
             else:
                 status = resp.status_code
                 err_type, err_msg = _error_fields(status, resp.content)
+            if zy_res is not None:
+                if status == 200 and not cancelled and not fail:
+                    zy_db.get_store().commit_quota_slot(zy_res)
+                else:
+                    zy_db.get_store().release_quota_slot(zy_res, record_error=(status >= 400 and status != 499))
+                zy_db.get_store().record_log(
+                    key_id=kid, key_name=kname, discord_id=zy_res.discord_id,
+                    protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
+                    status_code=status, duration_ms=elapsed, is_stream=False, usage=usage,
+                    error_type=err_type, error_message=err_msg,
+                    save_payload=zy_res.save_payload,
+                    request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
+                    response_payload=(resp.content.decode("utf-8", "ignore") if (resp is not None and zy_res.save_payload) else None),
+                )
             log_store.record(
                 key_id=kid, key_name=kname, model=model,
                 status=status,
@@ -3900,6 +4106,8 @@ async def _sse_with_ping(
     api_key: str, model: str,
     kid: str = "", kname: str = "", t0: float = 0.0,
     unwrapper: Any | None = None,
+    zy_res: zy_db.QuotaReservation | None = None,
+    protocol_name: str = "openai",
 ):
     """透传上游 SSE，等待期间插心跳；结束后把累计正文存进缓存。
 
@@ -4037,11 +4245,38 @@ async def _sse_with_ping(
             # 只有确实拿到正文或工具调用才算成功计次；报错/空流/中途断开都不扣配额
             if outcome["kind"] == "ok":
                 _record_model_success(model)
-                quota_store.consume(api_key, model)
             elif outcome["kind"] in ("error", "empty"):
                 _record_model_error(model, int(outcome.get("status") or 502))
+            if zy_res is not None:
+                stream_ok = outcome["kind"] == "ok" or (
+                    protocol_name == "gemini"
+                    and not cancelled
+                    and http_error is None
+                    and not gateway_error
+                    and len(collected) > 0
+                )
+                if stream_ok:
+                    zy_db.get_store().commit_quota_slot(zy_res)
+                else:
+                    zy_db.get_store().release_quota_slot(
+                        zy_res, record_error=(outcome["kind"] in ("error", "empty"))
+                    )
+                zy_db.get_store().record_log(
+                    key_id=kid, key_name=kname, discord_id=zy_res.discord_id,
+                    protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
+                    status_code=200 if stream_ok else int(outcome["status"]),
+                    duration_ms=elapsed, is_stream=True, usage=outcome.get("usage"),
+                    error_type="" if stream_ok else outcome["type"],
+                    error_message="" if stream_ok else outcome["msg"],
+                    save_payload=zy_res.save_payload,
+                    request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
+                    response_payload=bytes(collected).decode("utf-8", "ignore") if zy_res.save_payload else None,
+                )
+            elif outcome["kind"] == "ok":
+                quota_store.consume(api_key, model)
             if outcome["kind"] == "ok":
-                if outcome["text"]:
+                allow_cache = True if zy_res is None else bool(zy_res.save_payload)
+                if outcome["text"] and allow_cache:
                     try:
                         cache_store.save(
                             api_key, _cache_model_name(model), outcome["text"],

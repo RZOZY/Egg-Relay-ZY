@@ -28,7 +28,7 @@ def _env_int(name: str, default: int) -> int:
 # 由客户端（用户）自己决定何时再发。设成 2~5 才会自动换号重试。
 # 注意：这里的「重试」只指「请求失败后换号再打一次」，
 # 不影响 ensure_active_account 在请求前挑选可用账号。
-MAX_RETRIES = _env_int("AISTUDIO_MAX_RETRIES", 1)
+MAX_RETRIES = _env_int("AISTUDIO_MAX_RETRIES", 3)
 
 _switch_lock: asyncio.Lock | None = None
 _switch_lock_loop: asyncio.AbstractEventLoop | None = None
@@ -427,9 +427,18 @@ async def ensure_active_account(
         and rotator is not None
         and model
         and attempt == 0
-        and _rotator_strategy() in ("round_robin", "round-robin", "rr", "per_model_round_robin")
+        and _rotator_strategy()
+        in (
+            "quota_balanced",
+            "balanced",
+            "least_used",
+            "round_robin",
+            "round-robin",
+            "rr",
+            "per_model_round_robin",
+        )
     ):
-        # 分模型严格轮换：取号、绑定与上下文快照都在切号锁内完成，避免并发协程互相踩踏。
+        # 动态按模型选号（额度均衡 / 最少使用 / 分模型轮换）：取号、绑定与快照均在切号锁内完成
         async with _get_switch_lock():
             latest = account_svc.get_active_account() if account_svc else None
             best = await rotator.get_next_account(
@@ -444,7 +453,8 @@ async def ensure_active_account(
                 ):
                     if latest is None or latest.id != best.id:
                         logger.info(
-                            "分模型轮换: %s -> %s, model=%s",
+                            "按模型动态调度(%s): %s -> %s, model=%s",
+                            _rotator_strategy(),
                             latest.id if latest else current.id,
                             best.id,
                             model,
