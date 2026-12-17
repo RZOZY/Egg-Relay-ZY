@@ -101,9 +101,9 @@ case "$cmd" in
     stop_one mihomo
     ;;
   restart)
-    "$0" stop
+    bash "$0" stop
     sleep 1
-    "$0" start
+    bash "$0" start
     ;;
   status)
     echo "=== Egg-Relay-ZY 运行状态 ==="
