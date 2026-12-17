@@ -59,10 +59,13 @@ from fastapi.responses import (
 
 _GATEWAY_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _GATEWAY_DIR.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-if str(_GATEWAY_DIR) not in sys.path:
-    sys.path.insert(0, str(_GATEWAY_DIR))
+# Ensure _REPO_ROOT precedes _GATEWAY_DIR so `import gateway.zy` resolves the package
+# even when launched directly via `python gateway/gateway.py`.
+_gw_str = str(_GATEWAY_DIR)
+_root_str = str(_REPO_ROOT)
+sys.path[:] = [p for p in sys.path if p not in (_gw_str, _root_str)]
+sys.path.insert(0, _gw_str)
+sys.path.insert(0, _root_str)
 
 try:
     from dotenv import load_dotenv

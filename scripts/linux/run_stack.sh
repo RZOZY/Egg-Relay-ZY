@@ -31,7 +31,7 @@ start_one() {
     echo "  [跳过] $name 已在运行 (PID $(cat "$pidfile"))"
     return 0
   fi
-  nohup "$@" >> "$LOG_DIR/${name}.log" 2>&1 &
+  nohup "$@" </dev/null >> "$LOG_DIR/${name}.log" 2>&1 &
   echo $! > "$pidfile"
   echo "  [启动] $name (PID $!)"
 }
