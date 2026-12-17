@@ -682,8 +682,12 @@ async function loadAccountsTab() {
       const tCls = t.toLowerCase().includes('ultra') ? 'b-ultra' : (t.toLowerCase() === 'pro' ? 'b-info' : 'b-dim');
       const stBadge = a.session_expired ? '<span class="badge b-err">Cookie失效</span>' :
                       (!a.enabled ? '<span class="badge b-warn">已停用</span>' : '<span class="badge b-ok">在线可用</span>');
+      const primaryAcc = (a.email && (!a.name || a.name === 'Google')) ? a.email : (a.name || a.email || a.id);
+      const subAcc = (a.email && primaryAcc !== a.email)
+        ? a.email
+        : (a.email ? `${a.name || 'Google'} · ${a.id}` : `未检测邮箱 · ${a.id}`);
       return `<tr>
-        <td><b>${a.name || a.id}</b><div class="muted">${a.email || '未检测邮箱'}</div></td>
+        <td><b>${primaryAcc}</b><div class="muted">${subAcc}</div></td>
         <td><span class="badge ${tCls}">${t}</span></td>
         <td>${stBadge}</td>
         <td>${a.today_total_requests || 0} 次 <span class="tok-sub">${fmtTok(a.today_total_tokens)} tok</span></td>
@@ -985,12 +989,16 @@ async function loadMonitorTab() {
     if (mat.strategy) document.getElementById('rotatorStrategySel').value = mat.strategy;
     const models = mat.models || [];
     const labels = mat.model_labels || {};
-    let html = '<thead><tr><th>账号</th><th>档位</th><th>状态</th>' +
+    let html = '<thead><tr><th>账号 / 邮箱</th><th>档位</th><th>状态</th>' +
       models.map(m => `<th>${labels[m] || m}</th>`).join('') + '</tr></thead><tbody>';
     for (const acc of mat.accounts) {
       const stBadge = acc.session_expired ? '<span class="badge b-err">失效</span>' :
                       (!acc.enabled ? '<span class="badge b-warn">停用</span>' : '<span class="badge b-ok">正常</span>');
-      html += `<tr><td><b>${acc.name}</b></td><td><span class="badge ${String(acc.tier).toLowerCase().includes('ultra') ? 'b-ultra' : 'b-info'}">${acc.tier}</span></td><td>${stBadge}</td>`;
+      const primaryAcc = (acc.email && (!acc.name || acc.name === 'Google')) ? acc.email : (acc.name || acc.email || acc.account_id);
+      const subAcc = (acc.email && primaryAcc !== acc.email)
+        ? acc.email
+        : (acc.email ? `${acc.name || 'Google'} · ${acc.account_id}` : `未检测邮箱 · ${acc.account_id}`);
+      html += `<tr><td><b>${primaryAcc}</b><div class="muted">${subAcc}</div></td><td><span class="badge ${String(acc.tier).toLowerCase().includes('ultra') ? 'b-ultra' : 'b-info'}">${acc.tier}</span></td><td>${stBadge}</td>`;
       for (const m of models) {
         const c = (acc.models || {})[m] || {};
         if (c.supported === false) {
