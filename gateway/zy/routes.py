@@ -642,6 +642,13 @@ def build_zy_router(
             data = r.json() if r.content else {}
             if r.status_code == 200:
                 local_login_script.consume_sync_token(sync_token, burn=True)
+            else:
+                try:
+                    parsed_c = json.loads(cookies_raw)
+                    c_names = sorted({str(c.get("name") or "") for c in parsed_c if isinstance(c, dict)}) if isinstance(parsed_c, list) else []
+                except Exception:
+                    c_names = []
+                print(f"[zy-sync] probe-import failed HTTP {r.status_code}, cookie_names={c_names}, resp={data}", flush=True)
             return JSONResponse(data, status_code=r.status_code)
         except Exception as exc:
             return JSONResponse({"detail": f"上游导入探测失败: {exc}"}, status_code=502)

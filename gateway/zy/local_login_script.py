@@ -1,9 +1,9 @@
 """Generates a zero-dependency Windows .bat/.ps1 script for local official AI Studio login & auto-sync.
 
 Runs the user's real local Chrome or Edge on Windows (full YubiKey / Passkey support, 0ms latency,
-trusted local fingerprint & IP), captures all HttpOnly Google cookies via local CDP `Storage.getCookies`
-using built-in .NET `ClientWebSocket` (no Python or browser extension required), and pushes them
-straight to the Egg-Relay-ZY gateway using a 10-minute single-use Sync Token.
+trusted local fingerprint & IP), captures core + rotating HttpOnly Google cookies via local CDP
+`Storage.getCookies` matching `extension/edge-cookie-sync/src/shared.js` filtering rules, and pushes
+them straight to the Egg-Relay-ZY gateway using a 10-minute single-use Sync Token.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ def issue_sync_token(*, ttl_seconds: int = 600, name_prefix: str = "Google") -> 
     now = time.time()
     token = f"zysync_{secrets.token_urlsafe(24)}"
     with _TOKEN_LOCK:
-        # Prune expired tokens
         for k in [tk for tk, v in _SYNC_TOKENS.items() if float(v.get("exp", 0)) < now]:
             _SYNC_TOKENS.pop(k, None)
         _SYNC_TOKENS[token] = {
@@ -61,8 +60,8 @@ $ProfileDir = Join-Path $env:LOCALAPPDATA 'EggRelayZY\LoginBrowserProfile'
 
 Write-Host '======================================================' -ForegroundColor Cyan
 Write-Host '  Egg-Relay-ZY 本地官方 AI Studio 登录自动同步工具' -ForegroundColor Yellow
-Write-Host '  * 使用你本机正版 Chrome/Edge，原生支持 YubiKey/Passkey' -ForegroundColor Green
-Write-Host '  * 登完自动抓取全部 HttpOnly Cookie 推送至 VPS，零风控' -ForegroundColor Green
+Write-Host '  * 本机正版 Chrome/Edge，原生支持 YubiKey / Passkey' -ForegroundColor Green
+Write-Host '  * 自动等待登录态与旋转凭据就绪，严格按域过滤精准导入' -ForegroundColor Green
 Write-Host '======================================================' -ForegroundColor Cyan
 Write-Host ''
 
@@ -80,33 +79,43 @@ if (-not $browser) {{
     Read-Host '按回车退出'
     exit 1
 }}
-Write-Host "[1/3] 启动本机浏览器: $browser" -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
 
-$browserArgs = @(
-    "--remote-debugging-port=$CdpPort",
-    "--remote-debugging-address=127.0.0.1",
-    "--user-data-dir=`"$ProfileDir`"",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "https://aistudio.google.com/"
-)
-$proc = Start-Process -FilePath $browser -ArgumentList $browserArgs -PassThru
-
-# 2. 等待本地 CDP 调试端口就绪
+# 若上次专用登录端口已在运行则直接复用，否则新启动
 $wsUrl = $null
-for ($i = 0; $i -lt 30; $i++) {{
-    Start-Sleep -Milliseconds 400
-    try {{
-        $ver = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/version" -TimeoutSec 2
-        if ($ver.webSocketDebuggerUrl) {{
-            $wsUrl = $ver.webSocketDebuggerUrl
-            break
-        }}
-    }} catch {{}}
-}}
+try {{
+    $ver = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/version" -TimeoutSec 2
+    if ($ver.webSocketDebuggerUrl) {{ $wsUrl = $ver.webSocketDebuggerUrl }}
+}} catch {{}}
+
 if (-not $wsUrl) {{
-    Write-Host '[错误] 等待本地浏览器调试端口超时，请关闭已打开的专用登录窗口后重试。' -ForegroundColor Red
+    Write-Host "[1/3] 启动本机浏览器: $browser" -ForegroundColor Cyan
+    New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
+    $browserArgs = @(
+        "--remote-debugging-port=$CdpPort",
+        "--remote-debugging-address=127.0.0.1",
+        "--user-data-dir=`"$ProfileDir`"",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "https://aistudio.google.com/prompts/new_chat"
+    )
+    Start-Process -FilePath $browser -ArgumentList $browserArgs | Out-Null
+
+    for ($i = 0; $i -lt 30; $i++) {{
+        Start-Sleep -Milliseconds 400
+        try {{
+            $ver = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/version" -TimeoutSec 2
+            if ($ver.webSocketDebuggerUrl) {{
+                $wsUrl = $ver.webSocketDebuggerUrl
+                break
+            }}
+        }} catch {{}}
+    }}
+}} else {{
+    Write-Host "[1/3] 已复用正在运行的专用登录浏览器 (端口 $CdpPort)" -ForegroundColor Cyan
+}}
+
+if (-not $wsUrl) {{
+    Write-Host '[错误] 等待本地浏览器调试端口超时，请先关闭之前打开的专用登录窗口后重试。' -ForegroundColor Red
     Read-Host '按回车退出'
     exit 1
 }}
@@ -136,85 +145,136 @@ function Get-CdpCookies([string]$debuggerWsUrl) {{
     }}
 }}
 
-Write-Host '[2/3] 请在弹出的官方窗口中正常登录 Google AI Studio（支持 YubiKey / Passkey）...' -ForegroundColor Yellow
-Write-Host '      登录完成后进入 AI Studio 主界面，本窗口会自动抓取并同步！' -ForegroundColor Gray
+$CoreNames = @('SID','HSID','SSID','APISID','SAPISID','__Secure-1PSID','__Secure-3PSID','__Secure-1PAPISID','__Secure-3PAPISID','__Secure-1PSIDTS','__Secure-3PSIDTS','SIDCC','__Secure-1PSIDCC','__Secure-3PSIDCC')
+$AccountHostNames = @('LSID','__Host-1PLSID','__Host-3PLSID')
 
-$captured = $null
+function Collect-CleanGoogleCookies([string]$debuggerWsUrl) {{
+    $all = Get-CdpCookies $debuggerWsUrl
+    $byName = @{{}}
+    # 优先级 1：.google.com 与 aistudio.google.com 的核心/旋转 Cookie（绝不混入 OSID / __Host-GAPS / 其他子域干扰项）
+    foreach ($c in $all) {{
+        $dom = ([string]$c.domain).ToLower()
+        $name = [string]$c.name
+        $val = [string]$c.value
+        if (-not $name -or -not $val) {{ continue }}
+        if (($dom -eq '.google.com' -or $dom -eq 'google.com' -or $dom -eq 'aistudio.google.com' -or $dom -eq '.aistudio.google.com') -and ($CoreNames -contains $name)) {{
+            $byName[$name] = @{{
+                domain = $c.domain
+                expirationDate = $c.expires
+                hostOnly = $c.hostOnly
+                httpOnly = $c.httpOnly
+                name = $name
+                path = $c.path
+                sameSite = $c.sameSite
+                secure = $c.secure
+                session = (-not $c.expires)
+                value = $val
+            }}
+        }}
+    }}
+    # 优先级 2：accounts.google.com 的 LSID 续期种子（不覆盖已有的 .google.com 核心 Cookie）
+    foreach ($c in $all) {{
+        $dom = ([string]$c.domain).ToLower()
+        $name = [string]$c.name
+        $val = [string]$c.value
+        if (-not $name -or -not $val) {{ continue }}
+        if (($dom -eq 'accounts.google.com' -or $dom -eq '.accounts.google.com') -and ($AccountHostNames -contains $name) -and (-not $byName.ContainsKey($name))) {{
+            $byName[$name] = @{{
+                domain = $c.domain
+                expirationDate = $c.expires
+                hostOnly = $c.hostOnly
+                httpOnly = $c.httpOnly
+                name = $name
+                path = $c.path
+                sameSite = $c.sameSite
+                secure = $c.secure
+                session = (-not $c.expires)
+                value = $val
+            }}
+        }}
+    }}
+    $list = @()
+    foreach ($k in $byName.Keys) {{ $list += $byName[$k] }}
+    return @{{ list = $list; names = $byName }}
+}}
+
+Write-Host '[2/3] 请在弹出的官方 Chrome/Edge 中登录 Google，直到看到 AI Studio 对话主界面...' -ForegroundColor Yellow
+Write-Host '      (脚本会自动跳过 /welcome 未登录页，等待完整旋转凭据就绪后再同步)' -ForegroundColor Gray
+
+function Push-Cookies($snap) {{
+    $list = $snap.list
+    $names = $snap.names
+    $hasPsid = $names.ContainsKey('__Secure-1PSID') -or $names.ContainsKey('SID')
+    $hasSapi = $names.ContainsKey('SAPISID') -or $names.ContainsKey('__Secure-1PAPISID')
+    $hasTs   = $names.ContainsKey('__Secure-1PSIDTS') -or $names.ContainsKey('__Secure-3PSIDTS') -or $names.ContainsKey('SIDCC')
+    Write-Host "[3/3] 捕获核心凭据 $($list.Count) 条 (PSID:$hasPsid | SAPISID:$hasSapi | TS/SIDCC:$hasTs)，正在推送至 Altare..." -ForegroundColor Cyan
+
+    $cookiesJson = ConvertTo-Json -InputObject $list -Depth 6 -Compress
+    $bodyObj = @{{
+        sync_token = $SyncToken
+        name_prefix = $NamePrefix
+        cookies = $cookiesJson
+    }}
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes(($bodyObj | ConvertTo-Json -Depth 4 -Compress))
+    $resp = Invoke-RestMethod -Method Post -Uri "$GatewayUrl/__zy/admin/accounts/sync-by-token" -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 45
+    return $resp
+}}
+
 $deadline = (Get-Date).AddMinutes(10)
+$autoDetected = $false
 while ((Get-Date) -lt $deadline) {{
     Start-Sleep -Seconds 2
     try {{
         $pages = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2
-        $onAiStudio = $false
+        $onLoggedInApp = $false
         foreach ($p in $pages) {{
-            if ($p.type -eq 'page' -and $p.url -like 'https://aistudio.google.com/*' -and $p.url -notlike '*accounts.google.com*') {{
-                $onAiStudio = $true
+            if ($p.type -eq 'page' -and $p.url -like 'https://aistudio.google.com/*' -and $p.url -notlike '*/welcome*' -and $p.url -notlike '*accounts.google.com*') {{
+                $onLoggedInApp = $true
                 break
             }}
         }}
-        if (-not $onAiStudio) {{ continue }}
+        if (-not $onLoggedInApp) {{ continue }}
 
-        $all = Get-CdpCookies $wsUrl
-        $google = @()
-        $names = @{{}}
-        foreach ($c in $all) {{
-            $dom = ([string]$c.domain).ToLower()
-            if ($dom -like '*google.com*' -or $dom -like '*googleusercontent.com*') {{
-                $names[[string]$c.name] = $true
-                $google += @{{
-                    domain = $c.domain
-                    expirationDate = $c.expires
-                    hostOnly = $c.hostOnly
-                    httpOnly = $c.httpOnly
-                    name = $c.name
-                    path = $c.path
-                    sameSite = $c.sameSite
-                    secure = $c.secure
-                    session = (-not $c.expires)
-                    value = $c.value
-                }}
-            }}
-        }}
+        $snap = Collect-CleanGoogleCookies $wsUrl
+        $names = $snap.names
         $hasPsid = $names.ContainsKey('__Secure-1PSID') -or $names.ContainsKey('__Secure-3PSID') -or $names.ContainsKey('SID')
         $hasSapi = $names.ContainsKey('SAPISID') -or $names.ContainsKey('__Secure-1PAPISID') -or $names.ContainsKey('__Secure-3PAPISID')
-        if ($hasPsid -and $hasSapi) {{
-            $captured = $google
+        $hasTs   = $names.ContainsKey('__Secure-1PSIDTS') -or $names.ContainsKey('__Secure-3PSIDTS') -or $names.ContainsKey('SIDCC')
+        if ($hasPsid -and $hasSapi -and $hasTs) {{
+            Write-Host '      已检测到 AI Studio 主界面与完整旋转 Cookie，等待 3 秒稳定后自动同步...' -ForegroundColor Green
+            Start-Sleep -Seconds 3
+            $autoDetected = $true
             break
         }}
     }} catch {{}}
 }}
 
-if (-not $captured) {{
-    Write-Host '[超时] 10 分钟内未检测到完整登录态。' -ForegroundColor Red
-    Read-Host '按回车退出'
-    exit 1
-}}
-
-Write-Host "[3/3] 已捕获 $($captured.Count) 条完整 Google Cookie，正在加密推送至 Egg-Relay-ZY..." -ForegroundColor Cyan
-$cookiesJson = ConvertTo-Json -InputObject $captured -Depth 6 -Compress
-$bodyObj = @{{
-    sync_token = $SyncToken
-    name_prefix = $NamePrefix
-    cookies = $cookiesJson
-}}
-$bodyBytes = [System.Text.Encoding]::UTF8.GetBytes(($bodyObj | ConvertTo-Json -Depth 4 -Compress))
-
-try {{
-    $resp = Invoke-RestMethod -Method Post -Uri "$GatewayUrl/__zy/admin/accounts/sync-by-token" -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 40
-    Write-Host ''
-    Write-Host "🎉 同步成功！共自动识别入库 $($resp.imported_count) 个 Google 账号：" -ForegroundColor Green
-    foreach ($acc in $resp.accounts) {{
-        Write-Host "   - $($acc.name) | $($acc.email) | 订阅档位: $($acc.tier)" -ForegroundColor Green
+while ($true) {{
+    try {{
+        $snap = Collect-CleanGoogleCookies $wsUrl
+        if ($snap.list.Count -eq 0) {{
+            Write-Host '[提示] 尚未读到核心 Google Cookie，请确认已在浏览器中完成登录进入 AI Studio 聊天界面。' -ForegroundColor Yellow
+        }} else {{
+            $resp = Push-Cookies $snap
+            Write-Host ''
+            Write-Host "🎉 同步成功！共自动识别入库 $($resp.imported_count) 个 Google 账号：" -ForegroundColor Green
+            foreach ($acc in $resp.accounts) {{
+                Write-Host "   - $($acc.name) | $($acc.email) | 订阅档位: $($acc.tier)" -ForegroundColor Green
+            }}
+            Write-Host ''
+            Write-Host '现在可以关闭登录浏览器与本窗口，回到 /admin 页面刷新即可看到账号！' -ForegroundColor Yellow
+            Read-Host '按回车退出'
+            exit 0
+        }}
+    }} catch {{
+        Write-Host "[同步失败] $($_.Exception.Message)" -ForegroundColor Red
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) {{
+            Write-Host $_.ErrorDetails.Message -ForegroundColor Red
+        }}
     }}
-    Write-Host ''
-    Write-Host '现在可以关闭登录浏览器与本窗口，回到 /admin 页面刷新即可看到账号！' -ForegroundColor Yellow
-}} catch {{
-    Write-Host "[同步失败] $($_.Exception.Message)" -ForegroundColor Red
-    if ($_.ErrorDetails -and $_.ErrorDetails.Message) {{
-        Write-Host $_.ErrorDetails.Message -ForegroundColor Red
-    }}
+    $ans = Read-Host '请在浏览器中确保已进入 AI Studio 对话页（如有服务条款弹窗请点同意），按回车立即重试（输入 q 退出）'
+    if ($ans -eq 'q') {{ exit 1 }}
 }}
-Read-Host '按回车退出'
 """
 
 
