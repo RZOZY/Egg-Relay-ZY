@@ -191,33 +191,35 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     <div class="page-head">
       <h2>
         🤖 Google 账号池
-        <span class="tip" tabindex="0" data-tip="Google 禁止在网页 iframe 内嵌登录。在远端 VPS 上最抗风控、最省事的方式：在自己电脑的 Edge/Chrome 正常登录 Google AI Studio，装上内置插件点一下按钮自动提取 HttpOnly Cookie 同步过来（同步完即可关电脑，VPS 24h 自动保活）。">?</span>
+        <span class="tip" tabindex="0" data-tip="推荐直接点「官方 AI Studio 网页直登抓号」：在后台弹出真实的官方 Google 登录界面，登完自动抓取全部 HttpOnly Cookie 并识别 Pro/Ultra 档位入库，完成后自动关闭浏览器不占内存。">?</span>
       </h2>
       <div class="row-flex">
-        <button class="btn btn-amber" onclick="openModal('modalImportAcc')">➕ 导入账号</button>
+        <button class="btn btn-amber" onclick="openWebLogin()">🌐 官方 AI Studio 网页直登抓号</button>
+        <button class="btn btn-ghost" onclick="openModal('modalImportAcc')">📋 粘贴 Cookie</button>
         <button class="btn btn-ghost" onclick="loadAccountsTab()">刷新</button>
       </div>
     </div>
 
     <div class="hero-actions">
-      <div class="hero-tile">
+      <div class="hero-tile" style="border-color: rgba(245,158,11,0.38);">
         <strong>
-          🧩 方式一：浏览器插件一键抓登录态（推荐）
-          <span class="tip" tabindex="0" data-tip="无需手动 F12 抠 Cookie，也无需在服务器输密码。支持自动读取 Edge/Chrome 里已登录的多个 Google 账号（u/0, u/1...）并自动识别 Pro / Ultra 档位。">?</span>
+          🌐 方式一：官方 AI Studio 网页直登（最省事，类 GGGateway）
+          <span class="tip" tabindex="0" data-tip="点击后在服务器按需拉起正版 Google Chrome（自动走你的 500G Mihomo 纯净节点）并将画面实时投射到当前窗口。登录完成自动抓取全部 HttpOnly 凭据入库并释放内存。">?</span>
         </strong>
         <div class="row-flex">
-          <a class="btn btn-amber btn-sm" href="/__zy/admin/extension/download">⬇️ 下载插件 (.zip)</a>
-          <button class="btn btn-ghost btn-sm" onclick="openModal('modalExtGuide')">3 步安装指南</button>
+          <button class="btn btn-amber btn-sm" onclick="openWebLogin(true)">🚀 走 500G 代理打开官方登录</button>
+          <button class="btn btn-ghost btn-sm" onclick="openWebLogin(false)">直连打开</button>
         </div>
       </div>
       <div class="hero-tile">
         <strong>
-          📋 方式二：粘贴 Cookie 自动探测多账号
-          <span class="tip" tabindex="0" data-tip="支持插件一键复制的 JSON、Cookie-Editor 导出的 JSON 数组或原始 Cookie Header。提交后自动探测所有关联邮箱与 Free/Plus/Pro/Ultra 订阅档位。">?</span>
+          🧩 备用方式：插件同步 / 手动粘贴 Cookie
+          <span class="tip" tabindex="0" data-tip="若某个严格账号在远端遇到额外验证，可用内置浏览器插件在自己电脑一键提取，或直接粘贴 Cookie JSON 探测多号。">?</span>
         </strong>
         <div class="row-flex">
-          <button class="btn btn-ghost btn-sm" onclick="openModal('modalImportAcc')">打开导入窗口</button>
-          <a class="btn btn-ghost btn-sm" href="/upstream/#/accounts" target="_blank">上游高级管理 ↗</a>
+          <a class="btn btn-ghost btn-sm" href="/__zy/admin/extension/download">⬇️ 插件 (.zip)</a>
+          <button class="btn btn-ghost btn-sm" onclick="openModal('modalExtGuide')">插件指南</button>
+          <button class="btn btn-ghost btn-sm" onclick="openModal('modalImportAcc')">粘贴 Cookie</button>
         </div>
       </div>
     </div>
@@ -463,6 +465,35 @@ ADMIN_ZY_HTML = r"""<!doctype html>
 </main>
 
 <!-- ==================== MODALS ==================== -->
+<!-- ==================== LIVE OFFICIAL AI STUDIO LOGIN MODAL ==================== -->
+<div class="modal-bg" id="modalWebLogin">
+  <div class="modal" style="max-width: 1140px; padding: 14px 16px;">
+    <div class="row-flex" style="justify-content: space-between; margin-bottom: 10px;">
+      <div class="row-flex">
+        <b>🌐 官方 Google AI Studio 网页直登</b>
+        <span class="badge b-warn" id="wlBadge">正在启动浏览器...</span>
+      </div>
+      <div class="row-flex">
+        <button class="btn btn-ghost btn-sm" onclick="wlSend({type:'back'})">← 后退</button>
+        <button class="btn btn-ghost btn-sm" onclick="wlSend({type:'reload'})">↻ 刷新</button>
+        <button class="btn btn-green btn-sm" id="btnWlCapture" onclick="captureWebLogin()">✅ 我已登录，立即抓取入库</button>
+        <button class="btn btn-red btn-sm" onclick="closeWebLogin()">关闭</button>
+      </div>
+    </div>
+    <div class="row-flex" style="margin-bottom: 8px;">
+      <input id="wlUrlBar" value="https://aistudio.google.com/" style="flex:1; font-size:0.8rem; padding:5px 9px;"
+        onkeydown="if(event.key==='Enter')wlSend({type:'navigate', url:this.value})" />
+      <input id="wlPasteBox" placeholder="快速输入/粘贴邮箱、密码或验证码，按回车发送" style="width:310px; font-size:0.8rem; padding:5px 9px;"
+        onkeydown="if(event.key==='Enter'){wlSendText();}" />
+      <button class="btn btn-ghost btn-sm" onclick="wlSendText()">发送文本</button>
+    </div>
+    <div style="background:#000; border:1px solid var(--border); border-radius:10px; overflow:hidden; position:relative; text-align:center;">
+      <canvas id="wlCanvas" width="1100" height="720" tabindex="0"
+        style="width:100%; max-height:70vh; aspect-ratio:1100/720; display:block; cursor:pointer; outline:none;"></canvas>
+    </div>
+  </div>
+</div>
+
 <div class="modal-bg" id="modalExtGuide" onclick="if(event.target===this)closeModal('modalExtGuide')">
   <div class="modal">
     <h3><span>🧩 浏览器一键抓号插件（3 步）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalExtGuide')">✕</button></h3>
@@ -1027,6 +1058,148 @@ async function importMigration() {
     const r = await api('/__zy/admin/backup/import', { method: 'POST', body: fd });
     toast(`导入成功（恢复 ${r.extracted_files} 个文件），请刷新页面`);
   } catch (e) { toast(e.message); }
+}
+
+/* ==================== LIVE WEB LOGIN (CDP SCREENCAST) ==================== */
+let WL_WS = null;
+let WL_AUTO_CAPTURED = false;
+const WL_W = 1100, WL_H = 720;
+
+function wlSend(obj) {
+  if (WL_WS && WL_WS.readyState === 1) WL_WS.send(JSON.stringify(obj));
+}
+function wlSendText() {
+  const inp = document.getElementById('wlPasteBox');
+  const t = inp.value;
+  if (!t) return;
+  wlSend({ type: 'insertText', text: t });
+  inp.value = '';
+  document.getElementById('wlCanvas').focus();
+}
+function wlCanvasCoords(ev) {
+  const c = document.getElementById('wlCanvas');
+  const rect = c.getBoundingClientRect();
+  return {
+    x: Math.round(((ev.clientX - rect.left) / rect.width) * WL_W),
+    y: Math.round(((ev.clientY - rect.top) / rect.height) * WL_H),
+  };
+}
+function bindWlCanvasEvents() {
+  const c = document.getElementById('wlCanvas');
+  if (c.dataset.bound) return;
+  c.dataset.bound = '1';
+  c.addEventListener('mousedown', ev => {
+    c.focus();
+    const {x, y} = wlCanvasCoords(ev);
+    wlSend({ type: 'mouse', eventType: 'mousePressed', x, y, button: ev.button === 2 ? 'right' : 'left', clickCount: ev.detail || 1 });
+  });
+  c.addEventListener('mouseup', ev => {
+    const {x, y} = wlCanvasCoords(ev);
+    wlSend({ type: 'mouse', eventType: 'mouseReleased', x, y, button: ev.button === 2 ? 'right' : 'left', clickCount: ev.detail || 1 });
+  });
+  let lastMove = 0;
+  c.addEventListener('mousemove', ev => {
+    const now = Date.now();
+    if (now - lastMove < 50) return;
+    lastMove = now;
+    const {x, y} = wlCanvasCoords(ev);
+    wlSend({ type: 'mouse', eventType: 'mouseMoved', x, y, button: 'none', clickCount: 0 });
+  });
+  c.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    const {x, y} = wlCanvasCoords(ev);
+    wlSend({ type: 'mouse', eventType: 'mouseWheel', x, y, deltaX: ev.deltaX, deltaY: ev.deltaY });
+  }, { passive: false });
+  c.addEventListener('keydown', ev => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') return; // let paste handler fire
+    ev.preventDefault();
+    if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      wlSend({ type: 'insertText', text: ev.key });
+    } else {
+      wlSend({ type: 'key', eventType: 'keyDown', key: ev.key, code: ev.code, keyCode: ev.keyCode });
+    }
+  });
+  c.addEventListener('keyup', ev => {
+    if (ev.key.length > 1) {
+      wlSend({ type: 'key', eventType: 'keyUp', key: ev.key, code: ev.code, keyCode: ev.keyCode });
+    }
+  });
+  c.addEventListener('paste', ev => {
+    const txt = (ev.clipboardData || window.clipboardData).getData('text');
+    if (txt) { ev.preventDefault(); wlSend({ type: 'insertText', text: txt }); }
+  });
+}
+
+async function openWebLogin(useProxy = true) {
+  WL_AUTO_CAPTURED = false;
+  bindWlCanvasEvents();
+  const badge = document.getElementById('wlBadge');
+  badge.className = 'badge b-warn';
+  badge.textContent = '正在启动官方 Chrome...';
+  openModal('modalWebLogin');
+  try {
+    await api('/__zy/admin/weblogin/start', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ use_proxy: useProxy })
+    });
+    badge.className = 'badge b-info';
+    badge.textContent = '已就绪 · 请在画面中登录 Google';
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    WL_WS = new WebSocket(`${proto}//${location.host}/__zy/admin/weblogin/ws`);
+    const ctx = document.getElementById('wlCanvas').getContext('2d');
+    WL_WS.onmessage = ev => {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'frame' && m.data) {
+        const img = new Image();
+        img.onload = () => ctx.drawImage(img, 0, 0, WL_W, WL_H);
+        img.src = 'data:image/jpeg;base64,' + m.data;
+      } else if (m.type === 'url' && m.url) {
+        document.getElementById('wlUrlBar').value = m.url;
+      } else if (m.type === 'cookie_state') {
+        if (m.url) document.getElementById('wlUrlBar').value = m.url;
+        if (m.ready && !WL_AUTO_CAPTURED) {
+          WL_AUTO_CAPTURED = true;
+          badge.className = 'badge b-ok';
+          badge.textContent = '✅ 已检测到登录态，正在自动抓号入库...';
+          captureWebLogin();
+        }
+      } else if (m.type === 'error') {
+        badge.className = 'badge b-err';
+        badge.textContent = m.message || '连接中断';
+      }
+    };
+  } catch (e) {
+    badge.className = 'badge b-err';
+    badge.textContent = '启动失败: ' + e.message;
+    toast(e.message);
+  }
+}
+
+async function captureWebLogin() {
+  const btn = document.getElementById('btnWlCapture');
+  btn.disabled = true; btn.textContent = '抓取探测中...';
+  try {
+    const r = await api('/__zy/admin/weblogin/capture', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ name_prefix: 'Google' })
+    });
+    toast(`🎉 抓取成功！自动入库 ${r.imported_count || 1} 个账号，已释放浏览器内存`);
+    await closeWebLogin(false);
+    loadAccountsTab();
+  } catch (e) {
+    WL_AUTO_CAPTURED = false;
+    toast(e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = '✅ 我已登录，立即抓取入库';
+  }
+}
+
+async function closeWebLogin(callStop = true) {
+  if (WL_WS) { try { WL_WS.close(); } catch {} WL_WS = null; }
+  closeModal('modalWebLogin');
+  if (callStop) {
+    try { await api('/__zy/admin/weblogin/stop', { method: 'POST' }); } catch {}
+  }
 }
 
 initCsrf().then(loadAccountsTab);

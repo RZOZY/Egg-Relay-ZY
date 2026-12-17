@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+import json
 import time
 import zipfile
 from pathlib import Path
@@ -10,10 +12,10 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, File, Request, UploadFile
+from fastapi import APIRouter, File, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import backup_mgr, discord_auth, mihomo_mgr, vps_monitor
+from . import backup_mgr, discord_auth, mihomo_mgr, vps_monitor, web_login
 from .admin_zy_ui import ADMIN_ZY_HTML
 from .db import UNLIMITED, get_store
 from .portal_ui import PORTAL_HTML
@@ -627,6 +629,222 @@ def build_zy_router(
                 {"family": "Veo 视频", "min_tier": "Ultra", "free": "—", "plus": "—", "pro": "—", "ultra": "50 次"},
             ],
         }
+
+    # ------------------------------------------------------------------ Live Official AI Studio Web Login (CDP Screencast)
+
+    @router.get("/__zy/admin/weblogin/status")
+    async def admin_weblogin_status(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        return web_login.web_login_manager.status()
+
+    @router.post("/__zy/admin/weblogin/start")
+    async def admin_weblogin_start(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        body = await request.json() if (await request.body()) else {}
+        use_proxy = bool((body or {}).get("use_proxy", True))
+        proxy_url = f"http://127.0.0.1:{mihomo_mgr.mihomo_proxy_port()}"
+        try:
+            info = await web_login.web_login_manager.start(
+                use_proxy=use_proxy,
+                proxy_url=proxy_url,
+            )
+            return {"ok": True, "viewport": info["viewport"], "page_url": info.get("page_url", "")}
+        except Exception as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=500)
+
+    @router.post("/__zy/admin/weblogin/stop")
+    async def admin_weblogin_stop(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        await web_login.web_login_manager.stop()
+        return {"ok": True}
+
+    @router.post("/__zy/admin/weblogin/capture")
+    async def admin_weblogin_capture(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json() if (await request.body()) else {}
+        name_prefix = str((body or {}).get("name_prefix") or "Google").strip()
+        try:
+            cookies, page_url = await web_login.web_login_manager.grab_google_cookies()
+        except Exception as exc:
+            return JSONResponse({"detail": f"读取浏览器 Cookie 失败: {exc}"}, status_code=502)
+        if not web_login.has_aistudio_auth_cookies(cookies):
+            return JSONResponse(
+                {"detail": "尚未检测到完整 Google 登录态，请先在画面中完成登录并进入 AI Studio 主界面。"},
+                status_code=400,
+            )
+        try:
+            r = await client.post(
+                f"{get_upstream_url().rstrip('/')}/api/accounts/probe-import",
+                headers=_up_headers(),
+                json={"cookies": json.dumps(cookies, ensure_ascii=False), "name_prefix": name_prefix},
+                timeout=35.0,
+            )
+            data = r.json() if r.content else {}
+            if r.status_code == 200:
+                await web_login.web_login_manager.stop()
+            return JSONResponse(data, status_code=r.status_code)
+        except Exception as exc:
+            return JSONResponse({"detail": f"自动导入账号失败: {exc}"}, status_code=502)
+
+    @router.websocket("/__zy/admin/weblogin/ws")
+    async def admin_weblogin_ws(ws: WebSocket) -> None:
+        if not admin_cookie_ok(ws):  # type: ignore[arg-type]
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        import websockets as cdp_ws_lib
+
+        try:
+            info = await web_login.web_login_manager._get_target_info()
+            page_ws_url = info.get("page_ws")
+            if not page_ws_url:
+                await ws.send_json({"type": "error", "message": "登录浏览器未启动"})
+                await ws.close()
+                return
+        except Exception as exc:
+            await ws.send_json({"type": "error", "message": str(exc)})
+            await ws.close()
+            return
+
+        seq = 10
+
+        async def cdp_send(cdp_conn: Any, method: str, params: dict[str, Any] | None = None) -> int:
+            nonlocal seq
+            seq += 1
+            await cdp_conn.send(json.dumps({"id": seq, "method": method, "params": params or {}}))
+            return seq
+
+        try:
+            async with cdp_ws_lib.connect(page_ws_url, max_size=64 * 1024 * 1024) as cdp:
+                await cdp_send(cdp, "Page.enable")
+                await cdp_send(cdp, "Network.enable")
+                await cdp_send(
+                    cdp,
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": web_login.VIEWPORT_W,
+                        "height": web_login.VIEWPORT_H,
+                        "deviceScaleFactor": 1,
+                        "mobile": False,
+                    },
+                )
+                await cdp_send(
+                    cdp,
+                    "Page.startScreencast",
+                    {
+                        "format": "jpeg",
+                        "quality": 75,
+                        "maxWidth": web_login.VIEWPORT_W,
+                        "maxHeight": web_login.VIEWPORT_H,
+                        "everyNthFrame": 1,
+                    },
+                )
+
+                async def cdp_to_browser() -> None:
+                    while True:
+                        raw = await cdp.recv()
+                        msg = json.loads(raw)
+                        method = msg.get("method")
+                        if method == "Page.screencastFrame":
+                            p = msg.get("params") or {}
+                            sid = p.get("sessionId")
+                            if sid is not None:
+                                await cdp_send(cdp, "Page.screencastFrameAck", {"sessionId": sid})
+                            await ws.send_json({"type": "frame", "data": p.get("data", "")})
+                        elif method == "Page.frameNavigated":
+                            fr = (msg.get("params") or {}).get("frame") or {}
+                            if not fr.get("parentId") and fr.get("url"):
+                                await ws.send_json({"type": "url", "url": fr["url"]})
+
+                async def browser_to_cdp() -> None:
+                    while True:
+                        ev = await ws.receive_json()
+                        web_login.web_login_manager.touch()
+                        t = ev.get("type")
+                        if t == "mouse":
+                            await cdp_send(
+                                cdp,
+                                "Input.dispatchMouseEvent",
+                                {
+                                    "type": ev.get("eventType", "mouseMoved"),
+                                    "x": float(ev.get("x", 0)),
+                                    "y": float(ev.get("y", 0)),
+                                    "button": ev.get("button", "left"),
+                                    "clickCount": int(ev.get("clickCount", 1)),
+                                    "deltaX": float(ev.get("deltaX", 0)),
+                                    "deltaY": float(ev.get("deltaY", 0)),
+                                },
+                            )
+                        elif t == "key":
+                            params: dict[str, Any] = {
+                                "type": ev.get("eventType", "keyDown"),
+                                "key": ev.get("key", ""),
+                                "code": ev.get("code", ""),
+                                "windowsVirtualKeyCode": int(ev.get("keyCode", 0)),
+                            }
+                            if ev.get("text"):
+                                params["text"] = ev["text"]
+                            await cdp_send(cdp, "Input.dispatchKeyEvent", params)
+                        elif t == "insertText":
+                            txt = str(ev.get("text") or "")
+                            if txt:
+                                await cdp_send(cdp, "Input.insertText", {"text": txt})
+                        elif t == "navigate":
+                            target_url = str(ev.get("url") or "").strip()
+                            if target_url.startswith(("http://", "https://")):
+                                await cdp_send(cdp, "Page.navigate", {"url": target_url})
+                        elif t == "back":
+                            await cdp_send(cdp, "Runtime.evaluate", {"expression": "history.back()"})
+                        elif t == "reload":
+                            await cdp_send(cdp, "Page.reload")
+
+                async def cookie_watcher() -> None:
+                    while True:
+                        await asyncio.sleep(2.5)
+                        if not web_login.web_login_manager.is_running():
+                            return
+                        try:
+                            cookies, cur_url = await web_login.web_login_manager.grab_google_cookies()
+                            ready = web_login.has_aistudio_auth_cookies(cookies) and (
+                                "aistudio.google.com" in cur_url.lower()
+                            )
+                            await ws.send_json(
+                                {
+                                    "type": "cookie_state",
+                                    "ready": ready,
+                                    "cookie_count": len(cookies),
+                                    "url": cur_url,
+                                }
+                            )
+                        except Exception:
+                            pass
+
+                tasks = [
+                    asyncio.create_task(cdp_to_browser()),
+                    asyncio.create_task(browser_to_cdp()),
+                    asyncio.create_task(cookie_watcher()),
+                ]
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for p_task in pending:
+                    p_task.cancel()
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            try:
+                await ws.send_json({"type": "error", "message": str(exc)[:200]})
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ Ops & Migration Backup
 
