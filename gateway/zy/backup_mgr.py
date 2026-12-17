@@ -66,8 +66,9 @@ def export_migration_tar_bytes(store: ZyStore) -> bytes:
 
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
             for item in sorted(stage.rglob("*")):
-                arcname = item.relative_to(stage).as_posix()
-                tf.add(item, arcname=arcname)
+                if item.is_file():
+                    arcname = item.relative_to(stage).as_posix()
+                    tf.add(item, arcname=arcname, recursive=False)
 
     return buf.getvalue()
 
