@@ -95,13 +95,10 @@ if [ -d "$RELAY_DIR/aistudio-api" ] && { [ "${START_AISTUDIO:-0}" = "1" ] || [[ 
   fi
 fi
 
-DEFAULT_GW_HOST="${GATEWAY_BIND_HOST:-}"
-if [ -z "$DEFAULT_GW_HOST" ]; then
-  if [ ! -f "$RELAY_DIR/cloudflared/config.yml" ]; then
-    DEFAULT_GW_HOST="0.0.0.0"
-  else
-    DEFAULT_GW_HOST="127.0.0.1"
-  fi
+if [ ! -f "$RELAY_DIR/cloudflared/config.yml" ]; then
+  DEFAULT_GW_HOST="0.0.0.0"
+else
+  DEFAULT_GW_HOST="127.0.0.1"
 fi
 GW_BIND_HOST="${GATEWAY_HOST:-$DEFAULT_GW_HOST}"
 

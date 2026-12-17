@@ -14,7 +14,7 @@
    │ cloudflared (protocol: http2, edge-ip-version: 4)
    ▼
 [Cloud Node: InstaBox / VPS Linux /data/relay]
-   ├─ gateway (`gateway/gateway.py`)  127.0.0.1:3001  (CF 心跳保活 / 独立鉴权与配额 / 隔离缓存 / 7周期日志 / /admin)
+   ├─ gateway (`gateway/gateway.py`)  0.0.0.0:3001 / 127.0.0.1:3001  (CF 心跳保活 / 独立鉴权与配额 / 隔离缓存 / 7周期日志 / /admin + /upstream/* 统一控制台 / /portal-<令牌> 私密公网入口)
    └─ tailscaled                      <CLOUD_TS_IP>   (状态持久化于 /data/relay/tailscale-state)
    │
    │ Tailscale WireGuard 内网直连 (无 CF 100s 限制)
@@ -157,15 +157,18 @@ sudo tailscale up --hostname=instabox-relay
 ### 4.2 启动独立中转网关 `gateway`（`:3001`）
 ```bash
 cd /data/relay/gateway
+GATEWAY_HOST=0.0.0.0 \
 GATEWAY_UPSTREAM=http://<HOME_TS_IP>:8080 \
 GATEWAY_UPSTREAM_API_KEY=<AISTUDIO_INTERNAL_KEY> \
+GATEWAY_UPSTREAM_ADMIN_PASSWORD=<AISTUDIO_WEB_PASSWORD> \
 GATEWAY_ADMIN_PASSWORD=<ADMIN_PASSWORD> \
 GATEWAY_DOMAIN_SUFFIX=.<YOUR_DOMAIN> \
 nohup /data/relay/.venv/bin/python /data/relay/gateway/gateway.py >/data/relay/gateway/gw.out.log 2>/data/relay/gateway/gw.err.log &
 ```
+> 若不配置自定义域名，保留 `GATEWAY_DOMAIN_SUFFIX=.example.com` 且保持 `GATEWAY_QUICK_ALLOW_ADMIN=0` 即可：管理员通过 Tailscale IP、平台预览域名或 `/portal-<GATEWAY_ADMIN_PORTAL_TOKEN>` 登录，登录后通过统一控制台 `/admin` 与内嵌 `/upstream/*` 同时管理中转站与上游反代。
 
-### 4.3 配置 `cloudflared` 隧道
-`/data/relay/cloudflared/config.yml`（**必须强制 `http2` 与 IPv4**）：
+### 4.3 配置 `cloudflared` 隧道（可选，无域名时自动走 Quick Tunnel）
+若拥有自定义域名，在 `/data/relay/cloudflared/config.yml` 配置固定隧道（**必须强制 `http2` 与 IPv4**）：
 ```yaml
 tunnel: <TUNNEL_UUID>
 credentials-file: /data/relay/cloudflared/<TUNNEL_UUID>.json
@@ -182,10 +185,11 @@ ingress:
     service: http://127.0.0.1:3001
   - service: http_status:404
 ```
+> 若无 `/data/relay/cloudflared/config.yml`（且未设 `AUTO_QUICK_TUNNEL=0`），`start.sh` 会自动拉起 `cloudflared tunnel --url http://127.0.0.1:3001 --protocol http2 --edge-ip-version 4 --no-autoupdate`，将 `https://<slug>.trycloudflare.com` 写入 `cloudflared/current-url.txt`，并打印管理员私密入口 `https://<slug>.trycloudflare.com/portal-<token>`（未持有效私密口令或管理 Cookie 访问 Quick Tunnel 的 `/login`、`/admin`、`/upstream/*` 一律返回 `404`）。
 > 若本机 Windows 有代理软件（Clash）且也在跑 `cloudflared`，启动前必须清空 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 并设 `NO_PROXY=*`，并将 `*.argotunnel.com` 与 `cloudflared.exe` 设为 `DIRECT` + 加入 `fake-ip-filter`。
 
 ### 4.4 云端一键启动脚本（`/data/relay/start.sh`，仓库源 `scripts/linux/start.sh`）
-每次 InstaBox 实例恢复运行后幂等检查并拉起各组件：`tailscaled` → `aistudio-api`（如本地一体部署）→ `gateway/gateway.py` → `cloudflared run <tunnel>`。
+每次 InstaBox 实例恢复运行后幂等检查并拉起各组件：`tailscaled` → `aistudio-api`（如本地一体部署）→ `gateway/gateway.py`（无 `config.yml` 时默认监听 `0.0.0.0` 并对齐 `GATEWAY_QUICK_URL_FILE`/`GATEWAY_QUICK_LOG_FILE`）→ 固定 `cloudflared tunnel run <tunnel>` 或自动拉起 Quick Tunnel，并在末尾输出 Tailscale 管理面板、私密 `/portal-<token>` 入口、朋友 `/v1` 地址与 `.admin_password` 路径。
 
 ---
 
@@ -213,11 +217,12 @@ InstaBox 免费实例存在 `autoSuspendAfterSeconds: 1800`（30 分钟无活动
    - `GET http://127.0.0.1:8080/upstreams`（带 `Accept: text/html`）→ `200`
 2. **Tailscale 内网穿透**：
    - InstaBox 内执行 `curl -sf http://<HOME_TS_IP>:8080/health` → `200`
-3. **云端网关本地端口**：
+3. **云端网关与统一管理台本地端口**：
    - `curl -sf http://127.0.0.1:3001/__gateway/health` → `200`
-4. **公网穿透**：
-   - `GET https://admin.<YOUR_DOMAIN>/login` → `200`
-   - `GET https://<ACTIVE_SLUG>.<YOUR_DOMAIN>/v1/models`（无鉴权）→ `401`（证明已穿透至独立网关鉴权）
+   - 携带管理员 Cookie 访问 `GET http://127.0.0.1:3001/upstream/`（带 `Accept: text/html`）→ `200` 且注入 `window.__AISTUDIO_BASE__='/upstream'`；未登录访问 `/upstream/` → `302`
+4. **公网穿透与私密入口隔离**：
+   - 自定义域名模式：`GET https://admin.<YOUR_DOMAIN>/login` → `200`；`GET https://<ACTIVE_SLUG>.<YOUR_DOMAIN>/v1/models`（无鉴权）→ `401`
+   - 无域名 Quick Tunnel 模式：`GET https://<QUICK_HOST>/login` 与 `/admin`（无 Cookie）→ `404`；`GET https://<QUICK_HOST>/portal-<TOKEN>` → `200`；`POST /__gateway/login`（带有效 `password` + `portal`）→ `200` 且签发 Cookie 后可访问 `/admin` 与 `/upstream/`；字面 IP 带 `cf-connecting-ip` 访问 `/login` → `404`
 5. **端到端对话 & 独立上游隔离**：
    - 通过公网 `/v1/chat/completions` 调用非 `4a` 模型（如 `gemini-3.8-flash` 或 `流式扛截断-<prefix>gemini-4-neon`）正常返回正文；
    - 独立上游请求在 `aistudio-api` 请求明细的 `凭证` 列显示为 `<名称>独立上游`，且并发数不超过 `max_concurrency`。

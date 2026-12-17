@@ -10,7 +10,7 @@
 下游客户端 (SillyTavern / Cherry Studio / ChatBox 等)
     │
     ▼  HTTPS (朋友专用域名 / 临时隧道 /v1/*)
-Cloudflare Tunnel (cloudflared)
+Cloudflare Tunnel (cloudflared) —— 无自定义域名时，管理员走私密 /portal-<令牌> 或 Tailscale 直连
     │
     ▼  HTTP :3001
 Egg Relay 独立网关 (gateway/gateway.py)
@@ -19,9 +19,9 @@ Egg Relay 独立网关 (gateway/gateway.py)
   ├─ 响应缓存与 -缓存 重放 (cache_store.py -> cache/responses.json)
   ├─ 调用日志与周期统计 (log_store.py -> cache/logs.json)
   ├─ 流式 / 非流式防断连保活 + 短时连续报错自动冷却熔断
-  └─ 独立管理控制台 (/login -> /admin)
+  └─ 统一管理控制台 (/login 或 /portal-<令牌> -> /admin + /upstream/* 内嵌管理上游)
     │
-    ▼  Tailscale 私网 (例如 http://100.x.x.x:8080)
+    ▼  Tailscale 私网 (例如 http://100.x.x.x:8080) 或本机 127.0.0.1:8080
 本地反代 aistudio-api (:8080)
   ├─ Google AI Studio 账号池轮换 + WAA 签名 + 每日额度/429 冷却
   ├─ 模型白名单、思考深度、联网搜索（全局 & 单密钥）
@@ -70,7 +70,7 @@ Google AI Studio 鉴权依赖 `HttpOnly` 关键 Cookie（如 `__Secure-1PSID`、
      1. 先在 Edge 中打开并登录 `https://aistudio.google.com/`（支持同浏览器多账号 `u/0`、`u/1`、`u/2`...），并在 Edge 登录过一次 `aistudio-api` 后台（扩展会自动读取后台凭据）；
      2. 扩展默认开启 **「全自动获取与保活同步」**：每分钟自动巡检号池，检测到号池为空、重新登录或 Cookie 变化时，会**自动探测当前浏览器所有 Google 账号（`u/0`、`u/1`...）及订阅等级并直接导入/更新**，无需手动复制粘贴；
      3. 如果想**立即手动触发**，也可以点扩展图标里的 **「一键获取并导入全部账号」**；
-     4. **InstaBox 一体部署模式（`aistudio-api` 跑在 InstaBox 里）**：展开扩展面板里的 **「连接与自动保活设置」**，把 **「网关地址」** 从默认的 `http://127.0.0.1:8080` 改为 InstaBox 暴露出来的 `aistudio-api` 地址（例如 Tailscale IP `http://100.x.x.x:8080` 或绑定的 `https://...` 域名）并填好管理密码，保存后同样支持全自动同步与保活；若 `8080` 未对外暴露，可点 **「复制 Cookie JSON」** 到 `aistudio-api`「账号管理」粘贴导入。
+     4. **InstaBox 一体部署模式（`aistudio-api` 跑在 InstaBox 里）**：既可以在扩展面板 **「连接与自动保活设置」** 里把 **「网关地址」** 改为 Tailscale / 暴露出的 `8080` 地址自动同步，也可以不额外暴露 `8080`，直接点击 **「复制 Cookie JSON」** 后在 Egg Relay 统一管理台 **「本地反代 (`aistudio-api`) → 账号池与 Cookie」** 粘贴导入。
    - **后台自愈续期**：当短效 `__Secure-1PSIDTS` 过期或无 429 冷却触发 90 分钟预保活时，扩展会自动静默刷新或后台临时刷新页面并重新同步 Cookie，全程免人工干预。
 
 2. **方式二：手动导出 Cookie 导入（备用）**
@@ -110,10 +110,14 @@ docker compose up -d --build gateway
 | 变量名 | 说明 | 默认值 |
 |---|---|---|
 | `GATEWAY_UPSTREAM` | 上游 `aistudio-api` 地址 | Compose 默认 `http://aistudio-api:8080`，直接运行 `gateway.py` 默认 `http://127.0.0.1:8080` |
-| `GATEWAY_UPSTREAM_API_KEY` | 请求上游时自动替换的 API Key | Compose 默认复用 `AISTUDIO_WEB_PASSWORD`，直接运行默认空 |
+| `GATEWAY_UPSTREAM_API_KEY` | 请求上游时自动替换的 API Key | Compose / `start.sh` 默认复用 `AISTUDIO_WEB_PASSWORD`，直接运行默认空 |
+| `GATEWAY_UPSTREAM_ADMIN_PASSWORD` | 统一控制台 `/upstream/*` 内嵌管理上游时自动登录的密码 | Compose / `start.sh` 默认复用 `AISTUDIO_WEB_PASSWORD` |
 | `GATEWAY_ADMIN_PASSWORD` | `/admin` 管理后台登录密码 | 留空时首次启动自动生成随机密码并保存在 `gateway/cache/.admin_password` |
-| `GATEWAY_DOMAIN_SUFFIX` | 朋友子域名后缀（如 `.example.com`） | `.example.com` |
-| `GATEWAY_HOST` / `GATEWAY_PORT` | 监听地址与端口 | 直接运行 `127.0.0.1` / `3001`（Compose 容器内自动 `0.0.0.0`） |
+| `GATEWAY_ADMIN_PORTAL_TOKEN` | 无固定域名时用于临时隧道进入后台的私密路径 `/portal-<令牌>` | 留空时首次访问自动生成 16 位十六进制并保存在 `gateway/cache/.admin_portal_token` |
+| `GATEWAY_QUICK_ALLOW_ADMIN` | 是否允许直接通过 `*.trycloudflare.com/login` 进入后台 | `0`（关闭，仅允许持私密 `/portal-<令牌>` 的管理员登录） |
+| `GATEWAY_DOMAIN_SUFFIX` | 朋友子域名后缀（如 `.example.com`） | `.example.com`（此默认值下额外放行 InstaBox 等平台预览域名登录页） |
+| `GATEWAY_HOST` / `GATEWAY_BIND_HOST` / `GATEWAY_PORT` | 监听地址、Compose 宿主机绑定与端口 | 直接运行 `gateway.py` 默认 `127.0.0.1` / `3001`；`start.sh` 无 `config.yml` 时默认 `0.0.0.0` |
+| `AUTO_QUICK_TUNNEL` | `start.sh` 未检测到 `cloudflared/config.yml` 时是否自动拉起 Quick Tunnel | `1`（开启） |
 | `GATEWAY_MODEL_ERR_THRESHOLD` | 连续报错触发冷却的次数阈值 | `3` |
 | `GATEWAY_MODEL_ERR_WINDOW` | 连续报错统计窗口（秒） | `120` |
 | `GATEWAY_MODEL_COOLDOWN_SEC` | 触发熔断后的冷却禁用时长（秒） | `300` |
@@ -122,7 +126,7 @@ docker compose up -d --build gateway
 
 InstaBox 支持两种部署方式：
 - **方式 A（混合模式，推荐抗风控）**：`aistudio-api` 跑在本地电脑（住宅 IP），InstaBox 只跑 `gateway` + `cloudflared`，通过 Tailscale 互通。
-- **方式 B（纯 InstaBox 一体模式）**：把 `aistudio-api`、`gateway`（`GATEWAY_UPSTREAM=http://127.0.0.1:8080`）和 `cloudflared` 全放进 InstaBox `/data/relay/` 启动；此时 Cookie 仍可在本地 Edge 用 `extension/edge-cookie-sync` 扩展（将扩展「网关地址」指向 InstaBox 暴露的 `8080` 地址，或点「复制 Cookie JSON」粘贴进 `aistudio-api` 账号管理）一键导入。
+- **方式 B（纯 InstaBox 一体模式）**：把 `aistudio-api`、`gateway`（`GATEWAY_UPSTREAM=http://127.0.0.1:8080`）和 `cloudflared` 全放进 InstaBox `/data/relay/` 启动；Cookie 可通过 Edge `extension/edge-cookie-sync` 扩展点「复制 Cookie JSON」，再登录统一控制台「本地反代 (`aistudio-api`) → 账号池与 Cookie」粘贴导入（若已开放 Tailscale `:8080` 也可扩展自动同步）。
 
 > **关于 InstaBox 免费套餐规则的说明（重要）**：
 > InstaBox 免费沙盒有 `30 分钟无活动休眠` 与 `单次最长运行 120 分钟` 限制，且服务条款第 `2(e)(ii)` 条**禁止运行持续保活脚本/定时 Ping 人为阻止沙盒进入空闲**（触发后平台会发邮件警告并在 24 小时后自动暂停沙箱）。
@@ -132,7 +136,7 @@ InstaBox 支持两种部署方式：
 
 1. **InstaBox 持久化目录（`/data/relay/`）**：
    - 将仓库中的 `gateway/`（`gateway.py`、`admin_ui.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`requirements.txt` 与 `scripts/linux/start.sh`（放置为 `/data/relay/start.sh`），连同 `cloudflared/` 与 `tailscale-state/` 放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
-   - 确保沙盒内**未运行**任何定时 `keep-alive` / `curl` 循环保活脚本；`/data/relay/start.sh` 只会按顺序幂等拉起业务进程：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py` → `cloudflared tunnel ... run`。
+   - 确保沙盒内**未运行**任何定时 `keep-alive` / `curl` 循环保活脚本；执行 `bash /data/relay/start.sh` 只会按顺序幂等拉起业务进程：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py`（无 `config.yml` 时自动监听 `0.0.0.0:3001`）→ 有 `config.yml` 则启动命名隧道，无 `config.yml` 则自动拉起 Cloudflare Quick Tunnel，并在终端末尾直接打印 **Tailscale 管理入口**、**私密 `/portal-<令牌>` 公网入口**、**朋友 `/v1` 地址** 以及 **`.admin_password` 文件路径**。
 2. **本地定时重启配置（`.env`）**：
    在仓库根目录 `.env` 中填入：
    ```env
