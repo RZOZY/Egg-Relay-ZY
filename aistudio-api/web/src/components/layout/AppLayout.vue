@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
 import TokenSettingsModal from '@/components/modals/TokenSettingsModal.vue'
@@ -8,8 +8,10 @@ import ToastContainer from '@/components/ui/ToastContainer.vue'
 import { useAccountsStore } from '@/stores/accounts.ts'
 import { useSystemStore } from '@/stores/system.ts'
 import { useToastStore } from '@/stores/toast.ts'
+import { isEmbeddedMode } from '@/utils/basePath.ts'
 
 const route = useRoute()
+const router = useRouter()
 const accountsStore = useAccountsStore()
 const systemStore = useSystemStore()
 const toast = useToastStore()
@@ -17,6 +19,26 @@ const toast = useToastStore()
 const sidebarOpen = ref(false)
 const tokenModalOpen = ref(false)
 const refreshing = ref(false)
+const embedded = ref(isEmbeddedMode())
+
+function handleParentMessage(ev: MessageEvent) {
+  if (ev.origin && ev.origin !== window.location.origin) return
+  const data = ev.data
+  if (data && typeof data === 'object' && data.type === 'egg-nav' && typeof data.path === 'string') {
+    if (route.path !== data.path) {
+      void router.push(data.path)
+    }
+  }
+}
+
+onMounted(() => {
+  embedded.value = isEmbeddedMode()
+  window.addEventListener('message', handleParentMessage)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('message', handleParentMessage)
+})
 
 const currentTitle = computed(() => {
   const t = route.meta.title
@@ -46,16 +68,18 @@ async function handleRefresh() {
 
     <!-- Sidebar -->
     <Sidebar
+      v-if="!embedded"
       :open="sidebarOpen"
       @update:open="sidebarOpen = $event"
       @open-token-modal="tokenModalOpen = true"
     />
 
     <!-- Main Content Area -->
-    <div class="flex-1 lg:pl-64 flex flex-col min-w-0">
+    <div :class="['flex-1 flex flex-col min-w-0', embedded ? '' : 'lg:pl-64']">
       <Topbar
         :title="currentTitle"
         :refreshing="refreshing"
+        :embedded="embedded"
         @toggle-sidebar="sidebarOpen = !sidebarOpen"
         @open-token-modal="tokenModalOpen = true"
         @refresh="handleRefresh"

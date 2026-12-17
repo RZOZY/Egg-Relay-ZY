@@ -1318,6 +1318,84 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         finally:
             gateway.UPSTREAM_API_KEY = orig
 
+    def test_ipv6_host_parsing_and_quick_allow_admin_toggle(self):
+        class _R:
+            headers = {"host": "[::1]:3001"}
+        self.assertEqual(gateway._host_of(_R()), "::1")
+
+        orig_quick = gateway.QUICK_ALLOW_ADMIN
+        orig_url_file = gateway.QUICK_URL_FILE
+        gateway.QUICK_URL_FILE = _tmp_path("quick-admin-url.txt")
+        gateway.QUICK_URL_FILE.write_text("https://adm-test.trycloudflare.com\n", encoding="utf-8")
+        try:
+            gateway.QUICK_ALLOW_ADMIN = True
+            client = TestClient(gateway.app, base_url="https://adm-test.trycloudflare.com")
+            self.assertEqual(client.get("/login").status_code, 200)
+            self.assertEqual(client.get("/admin", follow_redirects=False).status_code, 302)
+        finally:
+            gateway.QUICK_ALLOW_ADMIN = orig_quick
+            gateway.QUICK_URL_FILE = orig_url_file
+
+    def test_upstream_console_proxy_security_and_html_rewrite(self):
+        # 1. HTML rewrite adds __AISTUDIO_BASE__ and prefixes /assets/ & /static/
+        raw = b'<html><head><script src="/assets/app.js"></script><link href="/static/a.css"></head></html>'
+        rewritten = gateway._rewrite_upstream_html(raw).decode("utf-8")
+        self.assertIn("window.__AISTUDIO_BASE__='/upstream'", rewritten)
+        self.assertIn('src="/upstream/assets/app.js"', rewritten)
+        self.assertIn('href="/upstream/static/a.css"', rewritten)
+
+        # 2. Unauthenticated request even from 127.0.0.1 cannot access /upstream/
+        local_client = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
+        r_unauth_html = local_client.get(
+            "/upstream/",
+            headers={"Accept": "text/html"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r_unauth_html.status_code, 302)
+        r_unauth_api = local_client.get("/upstream/stats")
+        self.assertEqual(r_unauth_api.status_code, 401)
+
+        # 3. Friend subdomain cannot access /upstream/
+        friend_client = TestClient(gateway.app, base_url="https://friend.example.com")
+        self.assertEqual(friend_client.get("/upstream/").status_code, 404)
+
+        # 4. Authenticated admin gets rewritten HTML & unified admin UI elements
+        orig_client = gateway._client
+        gateway._ADMIN_SESSIONS["ut-up"] = time.time() + 3600
+
+        class _HtmlClient:
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                class _Resp:
+                    status_code = 200
+                    headers = {"content-type": "text/html; charset=utf-8", "x-frame-options": "DENY"}
+                    content = b'<!doctype html><html><head><script src="/assets/idx.js"></script></head><body>ok</body></html>'
+                return _Resp()
+
+            async def get(self, url, headers=None, timeout=None):
+                return await self.request("GET", url, headers=headers, timeout=timeout)
+
+        gateway._client = _HtmlClient()
+        try:
+            adm = TestClient(gateway.app, base_url=ADMIN_HOST)
+            adm.cookies.set("gw_admin", "ut-up", domain="admin.example.com")
+            resp = adm.get("/upstream/", headers={"Accept": "text/html"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("window.__AISTUDIO_BASE__='/upstream'", resp.text)
+            self.assertIn("/upstream/assets/idx.js", resp.text)
+            self.assertNotIn("x-frame-options", {k.lower() for k in resp.headers.keys()})
+
+            ui_html = adm.get("/admin").text
+            self.assertIn('data-tab="upstream"', ui_html)
+            self.assertIn("admin-access-box", ui_html)
+            self.assertIn("ov-upstream-box", ui_html)
+
+            info = adm.get("/__gateway/access-info").json()
+            self.assertTrue(info["success"])
+            self.assertTrue(len(info["admin_urls"]) >= 1)
+        finally:
+            gateway._client = orig_client
+            gateway._ADMIN_SESSIONS.pop("ut-up", None)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -5,6 +5,7 @@ import { useAuthStore } from '@/stores/auth.ts'
 defineProps<{
   title: string
   refreshing?: boolean
+  embedded?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -20,6 +21,7 @@ const authStore = useAuthStore()
   <header class="h-16 bg-white/80 backdrop-blur-md border-b border-gray-200/80 px-4 sm:px-6 flex items-center justify-between sticky top-0 z-30">
     <div class="flex items-center gap-3">
       <button
+        v-if="!embedded"
         type="button"
         class="lg:hidden p-2 rounded-xl text-gray-600 hover:bg-gray-100 transition-colors cursor-pointer"
         @click="emit('toggleSidebar')"

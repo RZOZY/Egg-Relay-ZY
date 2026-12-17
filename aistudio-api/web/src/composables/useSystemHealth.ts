@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import { usePolling } from './usePolling.ts'
+import { withBase } from '@/utils/basePath.ts'
 
 export type SystemHealthState = 'checking' | 'online' | 'offline'
 
@@ -12,7 +13,7 @@ export function useSystemHealth(intervalMs = 15000) {
 
   async function check() {
     try {
-      const res = await fetch('/health')
+      const res = await fetch(withBase('/health'))
       state.value = res.ok ? 'online' : 'offline'
     } catch {
       state.value = 'offline'

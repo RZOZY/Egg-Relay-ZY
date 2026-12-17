@@ -1,3 +1,5 @@
+import { stripBase, withBase } from '@/utils/basePath.ts'
+
 export class ApiError extends Error {
   status: number
   detail: string
@@ -51,7 +53,7 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
     headers.set('Accept', 'application/json')
   }
 
-  const response = await fetch(url, {
+  const response = await fetch(withBase(url), {
     ...options,
     headers,
   })
@@ -61,9 +63,9 @@ export async function request<T>(url: string, options: RequestInit = {}): Promis
       clearToken()
       if (onUnauthorizedHandler) {
         onUnauthorizedHandler()
-      } else if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
-        const redirect = encodeURIComponent(window.location.pathname + window.location.search)
-        window.location.href = `/login?redirect=${redirect}`
+      } else if (typeof window !== 'undefined' && !stripBase(window.location.pathname).startsWith('/login')) {
+        const redirect = encodeURIComponent(stripBase(window.location.pathname) + window.location.search)
+        window.location.href = withBase(`/login?redirect=${redirect}`)
       }
     }
 

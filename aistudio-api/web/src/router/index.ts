@@ -57,12 +57,15 @@ const routes: RouteRecordRaw[] = [
   },
 ]
 
+import { getMountBase, markEmbeddedFromQuery } from '@/utils/basePath.ts'
+
 export const router = createRouter({
-  history: createWebHistory(),
+  history: createWebHistory(getMountBase() || '/'),
   routes,
 })
 
 router.beforeEach(async (to, _from, next) => {
+  markEmbeddedFromQuery(to.query.embed)
   // 设置文档标题
   if (to.meta.title && typeof to.meta.title === 'string') {
     document.title = `${to.meta.title} - AI Studio Proxy`
@@ -78,7 +81,7 @@ router.beforeEach(async (to, _from, next) => {
   const isPublic = to.meta.public === true
 
   if (authStore.authEnabled) {
-    if (!authStore.token) {
+    if (!authStore.token && !authStore.proxyAuthenticated) {
       if (!isPublic) {
         return next({ name: 'login', query: { redirect: to.fullPath } })
       }
@@ -94,4 +97,14 @@ router.beforeEach(async (to, _from, next) => {
   }
 
   next()
+})
+
+router.afterEach((to) => {
+  if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+    try {
+      window.parent.postMessage({ type: 'aistudio-route', path: to.path }, '*')
+    } catch {
+      // ignore postMessage errors
+    }
+  }
 })

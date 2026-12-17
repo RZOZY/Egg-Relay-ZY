@@ -30,18 +30,20 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import html
 import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
@@ -75,8 +77,23 @@ SEGMENTED_PREFIX = "流式扛截断-"
 
 UPSTREAM = os.getenv("GATEWAY_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
 UPSTREAM_API_KEY = os.getenv("GATEWAY_UPSTREAM_API_KEY", "").strip()
+UPSTREAM_ADMIN_PASSWORD = (
+    os.getenv("GATEWAY_UPSTREAM_ADMIN_PASSWORD")
+    or os.getenv("AISTUDIO_WEB_PASSWORD")
+    or ""
+).strip()
 GRACE = float(os.getenv("GATEWAY_GRACE", "10"))
 INTERVAL = float(os.getenv("GATEWAY_INTERVAL", "10"))
+
+
+def _upstream_admin_token() -> str:
+    return (
+        os.getenv("GATEWAY_UPSTREAM_ADMIN_PASSWORD")
+        or os.getenv("AISTUDIO_WEB_PASSWORD")
+        or UPSTREAM_ADMIN_PASSWORD
+        or UPSTREAM_API_KEY
+        or ""
+    ).strip()
 
 
 def _upstream_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -168,6 +185,11 @@ DOMAIN_SUFFIX = _normalize_domain_suffix(
 # 管理后台子域名，不受 slug 限制
 ADMIN_SLUG = os.getenv("GATEWAY_ADMIN_SLUG", "admin").lower()
 GATEWAY_PORT = int(os.getenv("GATEWAY_PORT", "3001"))
+# 是否允许通过临时隧道（*.trycloudflare.com）进入管理后台（无自有域名时可设为 1）
+QUICK_ALLOW_ADMIN = (
+    os.getenv("GATEWAY_QUICK_ALLOW_ADMIN", "").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 
 # 方案 B：朋友入口走 Cloudflare 临时域名（quick tunnel），管理后台仍用固定域名
 QUICK_URL_FILE = Path(
@@ -223,6 +245,8 @@ async def _startup() -> None:
     topped = _ensure_admin_unlimited_quota()
     if topped:
         print("[gateway] admin quota topped up: %d user(s)" % topped, flush=True)
+    if not (os.getenv("GATEWAY_ADMIN_PASSWORD") or "").strip():
+        _admin_password()
 
 
 @app.on_event("shutdown")
@@ -278,7 +302,15 @@ def _is_public(request: Request) -> bool:
 
 
 def _host_of(request: Request) -> str:
-    raw = request.headers.get("host") or ""
+    raw = (request.headers.get("host") or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(f"//{raw}")
+        if parsed.hostname:
+            return parsed.hostname.lower()
+    except Exception:
+        pass
     return raw.split(":")[0].strip().lower()
 
 
@@ -318,16 +350,18 @@ def _quick_host() -> str:
 
 
 def _quick_guard(host: str, method: str, normalized: str) -> JSONResponse | None:
-    """临时域名隔离：只认当前那一个，且只放行 /v1/*。
+    """临时域名隔离：只认当前那一个，默认只放行 /v1/*。
 
     旧的 quick tunnel 地址在换新后立即 404，避免朋友继续用废链接，
-    也避免有人拿它访问管理后台路径。
+    也避免有人拿它访问管理后台路径（除非显式开启 GATEWAY_QUICK_ALLOW_ADMIN=1）。
     """
     if not host.endswith(".trycloudflare.com"):
         return None
     current = _quick_host()
     if current and host != current:
         return _slug_reject("该临时地址已失效，请向管理员获取最新地址。")
+    if QUICK_ALLOW_ADMIN:
+        return None
     if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
         return _slug_reject("该地址只提供 /v1 API 服务。")
     return None
@@ -862,10 +896,15 @@ def _is_literal_ip(host: str) -> bool:
 
 def _is_admin_entry(request: Request) -> bool:
     host = _host_of(request)
+    if host.endswith(".trycloudflare.com"):
+        if not QUICK_ALLOW_ADMIN:
+            return False
+        current = _quick_host()
+        return not current or host == current
     if not _is_public(request):
         if host in ("127.0.0.1", "localhost", "::1") or _is_literal_ip(host):
             return True
-        if host and not host.endswith(".trycloudflare.com"):
+        if host:
             slug = _slug_of(host)
             if not slug or slug == ADMIN_SLUG:
                 return True
@@ -2467,6 +2506,163 @@ async def health(request: Request) -> Any:
     }
 
 
+def _collect_local_ips() -> tuple[list[str], list[str]]:
+    """Return (tailscale_ips, lan_ips) without blocking network I/O."""
+    ts_ips: list[str] = []
+    lan_ips: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ip_str: str) -> None:
+        ip_str = (ip_str or "").strip()
+        if not ip_str or ip_str in seen:
+            return
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return
+        if addr.version != 4 or addr.is_loopback or addr.is_link_local or addr.is_unspecified:
+            return
+        seen.add(ip_str)
+        if addr in ipaddress.ip_network("100.64.0.0/10"):
+            ts_ips.append(ip_str)
+        else:
+            lan_ips.append(ip_str)
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            _add(s.getsockname()[0])
+    except Exception:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add(str(info[4][0]))
+    except Exception:
+        pass
+
+    return ts_ips, lan_ips
+
+
+@app.get("/__gateway/access-info")
+async def gateway_access_info(request: Request) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    bind_host = os.getenv("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    ts_ips, lan_ips = _collect_local_ips()
+    req_host = request.headers.get("host") or f"127.0.0.1:{GATEWAY_PORT}"
+    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    current_admin_url = f"{scheme}://{req_host}/admin"
+
+    admin_urls = [current_admin_url]
+    local_url = f"http://127.0.0.1:{GATEWAY_PORT}/admin"
+    if local_url not in admin_urls:
+        admin_urls.append(local_url)
+    for ip in ts_ips:
+        u = f"http://{ip}:{GATEWAY_PORT}/admin"
+        if u not in admin_urls:
+            admin_urls.append(u)
+    for ip in lan_ips:
+        u = f"http://{ip}:{GATEWAY_PORT}/admin"
+        if u not in admin_urls:
+            admin_urls.append(u)
+
+    quick_url = _read_quick_url()
+    return {
+        "success": True,
+        "bind_host": bind_host,
+        "port": GATEWAY_PORT,
+        "current_admin_url": current_admin_url,
+        "admin_urls": admin_urls,
+        "tailscale_ips": ts_ips,
+        "lan_ips": lan_ips,
+        "domain_suffix": DOMAIN_SUFFIX,
+        "admin_slug": ADMIN_SLUG,
+        "quick_url": quick_url,
+        "quick_allow_admin": QUICK_ALLOW_ADMIN,
+        "upstream": UPSTREAM,
+    }
+
+
+@app.get("/__gateway/upstream/status")
+async def gateway_upstream_status(request: Request) -> Any:
+    deny = _require_admin_api(request)
+    if deny is not None:
+        return deny
+    assert _client is not None
+
+    base_info: dict[str, Any] = {
+        "reachable": False,
+        "upstream": UPSTREAM,
+        "auth_enabled": None,
+        "auth_ok": None,
+        "accounts_total": 0,
+        "accounts_active": 0,
+        "accounts_cooling": 0,
+        "accounts_expired": 0,
+        "total_requests": 0,
+        "error": "",
+    }
+    adm_tok = _upstream_admin_token()
+    hdrs: dict[str, str] = {"X-Relay-Source": "sumo-gateway"}
+    if adm_tok:
+        hdrs["Authorization"] = f"Bearer {adm_tok}"
+
+    try:
+        r_health, r_auth, r_rot, r_stats = await asyncio.gather(
+            _client.get(f"{UPSTREAM}/health", headers=hdrs, timeout=3.0),
+            _client.get(f"{UPSTREAM}/auth/check", headers=hdrs, timeout=3.0),
+            _client.get(f"{UPSTREAM}/rotation", headers=hdrs, timeout=3.0),
+            _client.get(f"{UPSTREAM}/stats", headers=hdrs, timeout=3.0),
+            return_exceptions=True,
+        )
+        if isinstance(r_health, Exception) or r_health.status_code >= 500:
+            err = str(r_health) if isinstance(r_health, Exception) else f"HTTP {r_health.status_code}"
+            base_info["error"] = f"无法连接本地反代 ({UPSTREAM}): {err}"
+            return base_info
+
+        base_info["reachable"] = r_health.status_code == 200
+        if not isinstance(r_auth, Exception) and r_auth.status_code == 200:
+            try:
+                base_info["auth_enabled"] = bool(r_auth.json().get("auth_enabled"))
+            except Exception:
+                pass
+
+        if not isinstance(r_rot, Exception):
+            if r_rot.status_code == 200:
+                base_info["auth_ok"] = True
+                try:
+                    accs = r_rot.json().get("accounts") or {}
+                    if isinstance(accs, dict):
+                        base_info["accounts_total"] = len(accs)
+                        for st in accs.values():
+                            if not isinstance(st, dict):
+                                continue
+                            if st.get("session_expired"):
+                                base_info["accounts_expired"] += 1
+                            elif float(st.get("cooldown_remaining") or 0) > 0:
+                                base_info["accounts_cooling"] += 1
+                            elif st.get("enabled", True):
+                                base_info["accounts_active"] += 1
+                except Exception:
+                    pass
+            elif r_rot.status_code == 401:
+                base_info["auth_ok"] = False
+
+        if not isinstance(r_stats, Exception) and r_stats.status_code == 200:
+            base_info["auth_ok"] = True
+            try:
+                totals = (r_stats.json() or {}).get("totals") or {}
+                base_info["total_requests"] = int(totals.get("requests") or 0)
+            except Exception:
+                pass
+    except Exception as exc:
+        base_info["error"] = str(exc)
+
+    return base_info
+
+
 @app.get("/__gateway/debug")
 async def debug_host(request: Request) -> Any:
     deny = _require_admin_api(request)
@@ -2909,6 +3105,132 @@ async def _serve_quota_query_model(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Egg-Quota-Check": "1"},
     )
+
+
+# ------------------------------------------------------------------ 上游控制台反向代理 (/upstream)
+
+
+def _rewrite_upstream_html(raw: bytes) -> bytes:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    if "__AISTUDIO_BASE__" not in text:
+        inject = "<script>window.__AISTUDIO_BASE__='/upstream';</script>"
+        if "<head>" in text:
+            text = text.replace("<head>", f"<head>\n    {inject}", 1)
+        else:
+            text = inject + text
+    for prefix in ("/assets/", "/static/"):
+        text = text.replace(f'"{prefix}', f'"/upstream{prefix}')
+        text = text.replace(f"'{prefix}", f"'/upstream{prefix}")
+    return text.encode("utf-8")
+
+
+async def _handle_upstream_console(request: Request, subpath: str) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        accept = (request.headers.get("accept") or "").lower()
+        if request.method in ("GET", "HEAD") and "text/html" in accept:
+            return RedirectResponse(url="/login", status_code=302)
+        return JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+
+    assert _client is not None
+    clean_sub = subpath.lstrip("/")
+    target = f"{UPSTREAM}/{clean_sub}" if clean_sub else f"{UPSTREAM}/"
+    if request.url.query:
+        target += "?" + request.url.query
+
+    fwd = _fwd_headers(request)
+    fwd.pop("cookie", None)
+    fwd["X-Relay-Source"] = "sumo-gateway"
+    has_auth = any(k.lower() == "authorization" for k in fwd)
+    if not has_auth:
+        tok = _upstream_admin_token()
+        if tok:
+            fwd["Authorization"] = f"Bearer {tok}"
+
+    body = await request.body()
+    try:
+        resp = await _client.request(
+            request.method,
+            target,
+            headers=fwd,
+            content=body,
+            timeout=60.0,
+        )
+    except Exception as exc:
+        accept = (request.headers.get("accept") or "").lower()
+        if request.method in ("GET", "HEAD") and "text/html" in accept:
+            err_html = (
+                "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+                "<body style='font-family:sans-serif;padding:36px;background:#f5f7fa;color:#111827'>"
+                "<div style='max-width:560px;margin:40px auto;background:#fff;border:1px solid #e5e7eb;"
+                "border-radius:14px;padding:24px'>"
+                "<h2 style='margin:0 0 10px'>无法连接本地反代 (aistudio-api)</h2>"
+                f"<p style='color:#6b7280;font-size:14px;line-height:1.6'>当前上游地址：<code>{html.escape(UPSTREAM)}</code><br>"
+                f"错误信息：{html.escape(str(exc)[:200])}</p>"
+                "<p style='font-size:13px;color:#4b5563'>请确认 aistudio-api 已启动，或检查 .env 中的 "
+                "<code>GATEWAY_UPSTREAM</code> 配置。</p>"
+                "<button onclick='location.reload()' style='padding:8px 16px;border:0;border-radius:8px;"
+                "background:#2563eb;color:#fff;cursor:pointer'>重试连接</button>"
+                "</div></body></html>"
+            )
+            return HTMLResponse(err_html, status_code=502)
+        return JSONResponse(
+            {"error": {"message": f"无法连接上游控制台 ({UPSTREAM}): {str(exc)[:160]}"}},
+            status_code=502,
+        )
+
+    out_headers = _back_headers(resp)
+    for k in list(out_headers.keys()):
+        if k.lower() in ("x-frame-options", "content-security-policy", "content-length"):
+            out_headers.pop(k, None)
+
+    loc = out_headers.get("location") or out_headers.get("Location")
+    if loc and loc.startswith("/") and not loc.startswith("//") and not loc.startswith("/upstream"):
+        out_headers.pop("location", None)
+        out_headers.pop("Location", None)
+        out_headers["Location"] = "/upstream" + loc
+
+    content = resp.content
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if "text/html" in ctype:
+        content = _rewrite_upstream_html(content)
+        out_headers["Cache-Control"] = "no-store"
+
+    return Response(
+        content=content,
+        status_code=resp.status_code,
+        headers=out_headers,
+    )
+
+
+@app.api_route("/upstream", methods=["GET", "HEAD"])
+async def upstream_root_redirect(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return RedirectResponse(url="/login", status_code=302)
+    qs = f"?{request.url.query}" if request.url.query else ""
+    return RedirectResponse(url=f"/upstream/{qs}", status_code=302)
+
+
+@app.api_route(
+    "/upstream/",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+)
+async def upstream_root_proxy(request: Request) -> Response:
+    return await _handle_upstream_console(request, "")
+
+
+@app.api_route(
+    "/upstream/{subpath:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+)
+async def upstream_subpath_proxy(request: Request, subpath: str) -> Response:
+    return await _handle_upstream_console(request, subpath)
 
 
 # ------------------------------------------------------------------ 主代理
@@ -3432,9 +3754,16 @@ async def _sse_with_ping(
 if __name__ == "__main__":
     import uvicorn
 
+    bind_host = os.getenv("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    ts_ips, lan_ips = _collect_local_ips()
+    print(f"[gateway] admin console: http://127.0.0.1:{GATEWAY_PORT}/admin", flush=True)
+    if bind_host == "0.0.0.0":
+        for ip in ts_ips + lan_ips:
+            print(f"[gateway] admin console (network): http://{ip}:{GATEWAY_PORT}/admin", flush=True)
+
     uvicorn.run(
         app,
-        host=os.getenv("GATEWAY_HOST", "127.0.0.1"),
+        host=bind_host,
         port=GATEWAY_PORT,
         log_level=os.getenv("GATEWAY_LOG_LEVEL", "info"),
         access_log=False,

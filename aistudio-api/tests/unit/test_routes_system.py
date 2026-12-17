@@ -205,3 +205,18 @@ tier_quotas:
         acc_fresh, st2, "gemini-4-hydrogen", current_account_id="acc_1"
     )
     assert score2 < score1
+
+
+@pytest.mark.asyncio
+async def test_relay_info_endpoint(monkeypatch):
+    monkeypatch.setenv("EGG_RELAY_URL", "https://relay.example.local/admin")
+    monkeypatch.setenv("GATEWAY_PORT", "3001")
+    async with _client() as client:
+        resp = await client.get("/auth/relay-info")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["configured_url"] == "https://relay.example.local/admin"
+        assert data["suggested_url"] == "https://relay.example.local/admin"
+        assert data["default_port"] == 3001
+        assert isinstance(data["local_online"], bool)
+

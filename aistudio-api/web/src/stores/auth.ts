@@ -2,10 +2,12 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { authApi } from '@/api/auth.ts'
 import { getToken, setToken, clearToken } from '@/api/client.ts'
+import { getMountBase, withBase } from '@/utils/basePath.ts'
 
 export const useAuthStore = defineStore('auth', () => {
   const authEnabled = ref(false)
   const token = ref(getToken())
+  const proxyAuthenticated = ref(false)
   const checking = ref(false)
   const initialized = ref(false)
 
@@ -19,6 +21,19 @@ export const useAuthStore = defineStore('auth', () => {
       }
 
       if (!token.value) {
+        if (getMountBase()) {
+          try {
+            const probe = await fetch(withBase('/stats'), {
+              headers: { Accept: 'application/json' },
+            })
+            if (probe.ok) {
+              proxyAuthenticated.value = true
+              return true
+            }
+          } catch {
+            // ignore and fall back to login
+          }
+        }
         return false
       }
 
@@ -28,6 +43,19 @@ export const useAuthStore = defineStore('auth', () => {
       } catch {
         clearToken()
         token.value = ''
+        if (getMountBase()) {
+          try {
+            const probe = await fetch(withBase('/stats'), {
+              headers: { Accept: 'application/json' },
+            })
+            if (probe.ok) {
+              proxyAuthenticated.value = true
+              return true
+            }
+          } catch {
+            // ignore
+          }
+        }
         return false
       }
     } catch {
@@ -46,6 +74,7 @@ export const useAuthStore = defineStore('auth', () => {
       await authApi.verifyToken(trimmed)
       setToken(trimmed)
       token.value = trimmed
+      proxyAuthenticated.value = false
       return true
     } catch {
       return false
@@ -55,6 +84,7 @@ export const useAuthStore = defineStore('auth', () => {
   function logout() {
     clearToken()
     token.value = ''
+    proxyAuthenticated.value = false
   }
 
   function updateToken(newToken: string) {
@@ -66,6 +96,7 @@ export const useAuthStore = defineStore('auth', () => {
   return {
     authEnabled,
     token,
+    proxyAuthenticated,
     checking,
     initialized,
     checkAuth,

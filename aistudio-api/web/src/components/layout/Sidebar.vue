@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { LayoutDashboard, Users, Sliders, Key, LogOut, ListOrdered, Server, Gauge } from 'lucide-vue-next'
+import { ref, onMounted } from 'vue'
+import { LayoutDashboard, Users, Sliders, Key, LogOut, ListOrdered, Server, Gauge, ExternalLink } from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth.ts'
 import { useRouter, useRoute } from 'vue-router'
 import { useSystemHealth } from '@/composables/useSystemHealth.ts'
+import { authApi } from '@/api/auth.ts'
 
 defineProps<{
   open: boolean
@@ -17,6 +19,19 @@ const authStore = useAuthStore()
 const router = useRouter()
 const route = useRoute()
 const { state: healthState } = useSystemHealth(15000)
+
+const relayUrl = ref('')
+const relayOnline = ref(false)
+
+onMounted(async () => {
+  try {
+    const info = await authApi.getRelayInfo()
+    relayUrl.value = info.suggested_url || ''
+    relayOnline.value = Boolean(info.local_online)
+  } catch {
+    // ignore relay probe errors
+  }
+})
 
 const navItems = [
   {
@@ -142,6 +157,24 @@ function handleLogout() {
 
     <!-- Footer Status / Action -->
     <div class="p-3 border-t border-gray-100 flex flex-col gap-2">
+      <a
+        v-if="relayUrl"
+        :href="relayUrl"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium text-brand-700 bg-brand-50/70 hover:bg-brand-100/80 transition-colors"
+        title="跳转到 Egg Relay 中转管理控制台"
+      >
+        <div class="flex items-center gap-2">
+          <span
+            class="w-2 h-2 rounded-full shrink-0"
+            :class="relayOnline ? 'bg-emerald-500' : 'bg-gray-400'"
+          />
+          <span>Egg Relay 中转控制台</span>
+        </div>
+        <ExternalLink class="w-3.5 h-3.5 text-brand-600 shrink-0" />
+      </a>
+
       <button
         v-if="authStore.authEnabled"
         type="button"

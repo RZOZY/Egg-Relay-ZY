@@ -46,9 +46,16 @@ ADMIN_HTML = r"""<!doctype html>
   .tag.err { background: #fee2e2; color: #991b1b; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   .hidden { display: none !important; }
+  .tag.warn { background: #fef3c7; color: #92400e; }
+  main.upstream-mode { padding: 0; max-width: none; display: flex; flex-direction: column; height: 100vh; }
+  #tab-upstream { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  .up-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 18px; background: var(--card); border-bottom: 1px solid var(--border); font-size: 13px; }
+  .up-frame { flex: 1; width: 100%; border: 0; background: var(--bg); min-height: calc(100vh - 48px); }
   @media (max-width: 768px) {
     aside { position: static; width: 100%; flex-direction: row; flex-wrap: wrap; }
     main { margin-left: 0; padding: 16px; }
+    main.upstream-mode { height: auto; }
+    .up-frame { min-height: 75vh; }
   }
 </style>
 </head>
@@ -62,11 +69,20 @@ ADMIN_HTML = r"""<!doctype html>
   <button class="nav-btn active" data-tab="overview">概览</button>
   <button class="nav-btn" data-tab="tokens">密钥与配额</button>
   <button class="nav-btn" data-tab="logs">调用日志</button>
-  <div class="nav-group">入口与缓存</div>
-  <button class="nav-btn" data-tab="friend">朋友地址</button>
+  <button class="nav-btn" data-tab="friend">入口与朋友地址</button>
   <button class="nav-btn" data-tab="cache">响应缓存</button>
+  <div class="nav-group">本地反代 (aistudio-api)</div>
+  <button class="nav-btn" data-tab="upstream" data-up-path="/">上游控制面板</button>
+  <button class="nav-btn" data-tab="upstream" data-up-path="/accounts">账号池与 Cookie</button>
+  <button class="nav-btn" data-tab="upstream" data-up-path="/quotas">上游额度总量</button>
+  <button class="nav-btn" data-tab="upstream" data-up-path="/settings">模型与系统配置</button>
+  <button class="nav-btn" data-tab="upstream" data-up-path="/upstreams">独立上游</button>
+  <button class="nav-btn" data-tab="upstream" data-up-path="/requests">上游请求明细</button>
   <div class="nav-foot">
-    <div>独立中转网关控制台</div>
+    <div style="display:flex;flex-direction:column;gap:6px">
+      <a href="/upstream/" target="_blank" rel="noopener noreferrer" style="color:var(--brand);text-decoration:none;font-weight:500">↗ 独立标签打开上游面板</a>
+      <button class="btn" id="btn-logout" style="width:100%;padding:6px 10px;font-size:12px">退出登录</button>
+    </div>
   </div>
 </aside>
 
@@ -74,13 +90,15 @@ ADMIN_HTML = r"""<!doctype html>
   <!-- 概览 -->
   <section id="tab-overview">
     <h1>系统概览</h1>
-    <div class="sub">保活网关 + Token 统计 + 缓存状态实时监控</div>
+    <div class="sub">保活网关 + 本地反代上游 + 缓存状态一站式监控</div>
     <div class="grid" id="ov-stats"></div>
+    <div class="card" id="ov-upstream-box">加载本地反代状态中...</div>
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <div><strong>快捷操作</strong></div>
         <div class="row">
           <button class="btn" id="btn-ov-refresh">刷新状态</button>
+          <button class="btn" id="btn-ov-accounts">管理上游账号</button>
           <button class="btn primary" id="btn-ov-logs">查看调用日志</button>
         </div>
       </div>
@@ -157,10 +175,11 @@ ADMIN_HTML = r"""<!doctype html>
     </div>
   </section>
 
-  <!-- 朋友地址 -->
+  <!-- 入口与朋友地址 -->
   <section id="tab-friend" class="hidden">
-    <h1>朋友地址</h1>
-    <div class="sub">查看对外分发给朋友的 API 入口</div>
+    <h1>入口与朋友地址</h1>
+    <div class="sub">无需 Cloudflare 域名也可直接访问管理控制台；下方可配置对外分发给朋友的 API 入口</div>
+    <div class="card" id="admin-access-box">加载管理入口中...</div>
     <div class="card" id="friend-box">加载中...</div>
   </section>
 
@@ -176,6 +195,21 @@ ADMIN_HTML = r"""<!doctype html>
       </div>
     </div>
     <div class="card" id="cache-box">加载中...</div>
+  </section>
+
+  <!-- 内嵌本地反代控制台 -->
+  <section id="tab-upstream" class="hidden">
+    <div class="up-bar">
+      <div>
+        <strong>本地反代控制台 (aistudio-api)</strong>
+        <span id="up-route-badge" class="mono" style="margin-left:8px;color:var(--muted)">/</span>
+      </div>
+      <div class="row">
+        <button class="btn" id="btn-up-reload" style="padding:5px 11px;font-size:12px">刷新内嵌页</button>
+        <a id="btn-up-popout" class="btn primary" href="/upstream/" target="_blank" rel="noopener noreferrer" style="padding:5px 11px;font-size:12px;text-decoration:none">新窗口打开</a>
+      </div>
+    </div>
+    <iframe id="upstream-frame" class="up-frame" title="aistudio-api 控制台"></iframe>
   </section>
 </main>
 
@@ -219,7 +253,66 @@ function fmtTime(ts) {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-function switchTab(tab) {
+let _currentUpPath = '/';
+let _upstreamLoaded = false;
+
+function _normalizeUpPath(p) {
+  if (!p) return '/';
+  return p.startsWith('/') ? p : '/' + p;
+}
+
+function openUpstream(upPath) {
+  const path = _normalizeUpPath(upPath);
+  _currentUpPath = path;
+  const mainEl = document.querySelector('main');
+  if (mainEl) mainEl.classList.add('upstream-mode');
+  document.querySelectorAll('.nav-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === 'upstream' && _normalizeUpPath(b.dataset.upPath) === path);
+  });
+  document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-upstream'));
+  $('up-route-badge').textContent = '/upstream' + path;
+  $('btn-up-popout').setAttribute('href', '/upstream' + path);
+
+  const frame = $('upstream-frame');
+  const targetUrl = '/upstream' + path + (path.includes('?') ? '&' : '?') + 'embed=1';
+  if (!_upstreamLoaded || !frame.getAttribute('src')) {
+    frame.setAttribute('src', targetUrl);
+    _upstreamLoaded = true;
+  } else {
+    try {
+      frame.contentWindow.postMessage({type: 'egg-nav', path}, location.origin);
+    } catch {
+      frame.setAttribute('src', targetUrl);
+    }
+  }
+}
+
+window.addEventListener('message', (ev) => {
+  if (ev.origin !== location.origin) return;
+  const data = ev.data;
+  if (data && typeof data === 'object' && data.type === 'aistudio-route' && typeof data.path === 'string') {
+    const p = _normalizeUpPath(data.path);
+    _currentUpPath = p;
+    $('up-route-badge').textContent = '/upstream' + p;
+    $('btn-up-popout').setAttribute('href', '/upstream' + p);
+    const tabUp = $('tab-upstream');
+    if (tabUp && !tabUp.classList.contains('hidden')) {
+      document.querySelectorAll('.nav-btn').forEach(b => {
+        if (b.dataset.tab === 'upstream') {
+          b.classList.toggle('active', _normalizeUpPath(b.dataset.upPath) === p);
+        }
+      });
+    }
+  }
+});
+
+function switchTab(tab, upPath) {
+  if (tab === 'upstream') {
+    openUpstream(upPath || '/');
+    return;
+  }
+  const mainEl = document.querySelector('main');
+  if (mainEl) mainEl.classList.remove('upstream-mode');
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + tab));
   if (tab === 'overview') loadOverview();
@@ -234,9 +327,20 @@ function run(fn) {
     catch (err) { alert(err && err.message ? err.message : String(err)); }
   };
 }
-document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', run(() => switchTab(b.dataset.tab))));
+document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', run(() => switchTab(b.dataset.tab, b.dataset.upPath))));
 $('btn-ov-refresh').addEventListener('click', run(loadOverview));
+$('btn-ov-accounts').addEventListener('click', () => switchTab('upstream', '/accounts'));
 $('btn-ov-logs').addEventListener('click', () => switchTab('logs'));
+$('btn-up-reload').addEventListener('click', () => {
+  const frame = $('upstream-frame');
+  const targetUrl = '/upstream' + _currentUpPath + (_currentUpPath.includes('?') ? '&' : '?') + 'embed=1';
+  frame.setAttribute('src', targetUrl);
+  _upstreamLoaded = true;
+});
+$('btn-logout').addEventListener('click', run(async () => {
+  await api('/__gateway/logout', {method: 'POST'});
+  location.replace('/login');
+}));
 $('btn-tok-create').addEventListener('click', run(createToken));
 $('btn-tok-refresh').addEventListener('click', run(loadTokens));
 $('btn-log-refresh').addEventListener('click', run(loadLogs));
@@ -244,7 +348,11 @@ $('btn-cache-refresh').addEventListener('click', run(loadCache));
 $('btn-cache-clear').addEventListener('click', run(clearAllCache));
 
 async function loadOverview() {
-  const [h, l] = await Promise.all([api('/__gateway/health'), api('/__gateway/logs?limit=1')]);
+  const [h, l, u] = await Promise.all([
+    api('/__gateway/health'),
+    api('/__gateway/logs?limit=1'),
+    api('/__gateway/upstream/status').catch(() => null),
+  ]);
   const st = h.stats || {};
   const ls = l.stats || {};
   const ch = h.cache || {};
@@ -254,6 +362,47 @@ async function loadOverview() {
     ['缓存条目 / 重放', `${ch.entries ?? 0} / ${st.cache_replay ?? 0}`],
     ['最近总 Token', ls.total_tokens ?? 0],
   ].map(([k, v]) => `<div class="card"><div class="stat-k">${esc(k)}</div><div class="stat-v">${esc(v)}</div></div>`).join('');
+
+  const ubox = $('ov-upstream-box');
+  if (!u || !u.reachable) {
+    ubox.innerHTML = `
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <strong>本地反代上游 (aistudio-api)</strong>
+          <span class="tag err" style="margin-left:8px">未连通</span>
+          <div style="font-size:12px;color:var(--muted);margin-top:6px">地址：<span class="mono">${esc((u && u.upstream) || h.upstream || '-')}</span>${u && u.error ? ' · ' + esc(u.error) : ''}</div>
+        </div>
+        <button class="btn" id="btn-ov-up-open">打开上游面板</button>
+      </div>`;
+  } else {
+    const authHint = u.auth_enabled
+      ? (u.auth_ok === false ? '<span class="tag warn">需在上游面板输入管理密码</span>' : '<span class="tag ok">已自动鉴权连通</span>')
+      : '<span class="tag warn">上游免密模式</span>';
+    ubox.innerHTML = `
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div>
+          <strong>本地反代上游 (aistudio-api)</strong>
+          <span class="tag ok" style="margin-left:8px">在线</span>
+          ${authHint}
+        </div>
+        <div class="row">
+          <button class="btn primary" id="btn-ov-up-acc">管理账号池</button>
+          <button class="btn" id="btn-ov-up-cfg">模型配置</button>
+          <button class="btn" id="btn-ov-up-open">打开上游概览</button>
+        </div>
+      </div>
+      <div style="font-size:13px;color:var(--muted)">
+        上游地址：<span class="mono">${esc(u.upstream || '-')}</span>
+        · 账号总计 <b>${esc(u.accounts_total ?? 0)}</b>
+        （可用 <b style="color:var(--ok)">${esc(u.accounts_active ?? 0)}</b>
+        / 冷却 <b>${esc(u.accounts_cooling ?? 0)}</b>
+        / 失效 <b style="color:var(--err)">${esc(u.accounts_expired ?? 0)}</b>）
+        · 上游累计请求 <b>${esc(u.total_requests ?? 0)}</b>
+      </div>`;
+  }
+  if ($('btn-ov-up-acc')) $('btn-ov-up-acc').addEventListener('click', () => switchTab('upstream', '/accounts'));
+  if ($('btn-ov-up-cfg')) $('btn-ov-up-cfg').addEventListener('click', () => switchTab('upstream', '/settings'));
+  if ($('btn-ov-up-open')) $('btn-ov-up-open').addEventListener('click', () => switchTab('upstream', '/'));
 }
 
 let _selectedQuotaKey = '';
@@ -489,9 +638,47 @@ async function loadLogs() {
 }
 
 async function loadFriend() {
-  const s = await api('/__gateway/slug');
-  let q = {};
-  try { q = await api('/__gateway/quick-url'); } catch {}
+  const [s, acc, q] = await Promise.all([
+    api('/__gateway/slug'),
+    api('/__gateway/access-info').catch(() => null),
+    api('/__gateway/quick-url').catch(() => ({})),
+  ]);
+
+  const abox = $('admin-access-box');
+  if (acc) {
+    const urls = acc.admin_urls || [];
+    const bindHint = acc.bind_host === '127.0.0.1'
+      ? '当前仅绑定 127.0.0.1（仅本机可访问；如需局域网/Tailscale/VPS IP 访问，请将 .env 中的 GATEWAY_HOST 或 GATEWAY_BIND_HOST 改为 0.0.0.0）'
+      : `当前监听 ${acc.bind_host}:${acc.port}，本机 / 局域网 / Tailscale / VPS IP 均可直接进入（无需 Cloudflare 域名）`;
+    const quickAdminText = acc.quick_allow_admin
+      ? (acc.quick_url ? `${acc.quick_url}/admin（已开启无域名临时隧道后台访问）` : '已允许通过临时隧道访问后台（生成临时域名后可用）')
+      : '默认关闭（保护朋友地址不暴露后台；如无自有域名需远程进后台，可在 .env 设 GATEWAY_QUICK_ALLOW_ADMIN=1）';
+    abox.innerHTML = `
+      <div style="margin-bottom:10px"><strong>管理员控制台直连入口（不用 CF 域名也能进）</strong></div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px">${esc(bindHint)}</div>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px">
+        ${urls.map((u, idx) => `
+          <div class="row" style="justify-content:space-between;padding:6px 10px;background:#f8fafc;border:1px solid var(--border);border-radius:8px">
+            <span class="mono">${esc(u)}</span>
+            <button class="btn js-copy-admin" data-idx="${idx}" style="padding:4px 10px;font-size:12px">复制</button>
+          </div>`).join('')}
+      </div>
+      <div style="font-size:12px;color:var(--muted)">
+        临时隧道后台权限：${esc(quickAdminText)}<br>
+        通过本控制台左侧「本地反代 (aistudio-api)」即可一站式管理上游账号池与模型，无需单独暴露 8080 端口。
+      </div>`;
+    abox.querySelectorAll('.js-copy-admin').forEach(btn => {
+      const target = urls[Number(btn.dataset.idx)];
+      if (!target) return;
+      btn.addEventListener('click', () => navigator.clipboard.writeText(target).then(() => {
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = '复制'; }, 1200);
+      }));
+    });
+  } else {
+    abox.innerHTML = '<div style="color:var(--muted);font-size:13px">管理入口：当前浏览器地址 + /admin</div>';
+  }
+
   const fixedText = s.url
     ? s.url
     : (s.slug
@@ -499,6 +686,7 @@ async function loadFriend() {
         : '未限制（如需启用随机前缀，点击下方按钮或设置 GATEWAY_DOMAIN_SUFFIX）');
   const quickText = q.api_url || q.url || '未运行';
   $('friend-box').innerHTML = `
+    <div style="margin-bottom:10px"><strong>朋友 API 分发入口</strong></div>
     <p><b>固定域名当前入口：</b><span class="mono">${esc(fixedText)}</span></p>
     <p><b>临时隧道当前地址：</b><span class="mono" id="quick-url-val">${esc(quickText)}</span></p>
     <div class="row" style="margin-top:12px">
