@@ -59,8 +59,35 @@ const routes: RouteRecordRaw[] = [
 
 import { getMountBase, markEmbeddedFromQuery } from '@/utils/basePath.ts'
 
+/**
+ * 包装 vue-router 的 HTML5 History 实现，屏蔽其注册在 document 上的 visibilitychange 监听器。
+ * vue-router 会在最小化/切后台变为 hidden 时调用 history.replaceState 保存滚动位置，
+ * 在特定浏览器扩展/宿主环境下会立即将刚最小化的浏览器窗口重新拉回前台。
+ */
+function createSafeWebHistory(base?: string) {
+  if (typeof document === 'undefined') {
+    return createWebHistory(base)
+  }
+  const origAddEventListener = document.addEventListener.bind(document)
+  document.addEventListener = ((
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ) => {
+    if (type === 'visibilitychange') {
+      return
+    }
+    origAddEventListener(type, listener, options)
+  }) as typeof document.addEventListener
+  try {
+    return createWebHistory(base)
+  } finally {
+    document.addEventListener = origAddEventListener
+  }
+}
+
 export const router = createRouter({
-  history: createWebHistory(getMountBase() || '/'),
+  history: createSafeWebHistory(getMountBase() || '/'),
   routes,
 })
 
