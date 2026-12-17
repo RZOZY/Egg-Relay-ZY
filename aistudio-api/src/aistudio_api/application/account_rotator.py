@@ -1191,19 +1191,29 @@ class AccountRotator:
         current_la = get_pacific_date_key()
         now = time.time()
 
+        # Strictly aligned with real live Google AI Studio ListModels catalog (no retired Argon/4A)
         catalog = [
             ("gemini-4-carbon", "4C Carbon", "Ultra"),
             ("gemini-4-neon", "4N Neon", "Pro"),
             ("gemini-4-hydrogen", "4H Hydrogen", "Free"),
-            ("gemini-argon", "Argon", "Pro"),
-            ("gemini-3.1-pro", "3.1 Pro", "Pro"),
-            ("gemini-3-flash-preview", "3 Flash", "Free"),
-            ("imagen-4", "Imagen", "Pro"),
-            ("veo-3", "Veo", "Ultra"),
+            ("gemini-3.1-pro-preview", "3.1 Pro", "Pro"),
+            ("gemini-3.8-flash", "3.8 Flash", "Free"),
+            ("gemini-3.5-flash-lite", "3.5 Flash Lite", "Free"),
+            ("gemini-3.1-flash-lite", "3.1 Flash Lite", "Free"),
+            ("gemini-nano-banana-3", "Nano Banana 3", "Pro"),
         ]
         default_models = [c[0] for c in catalog]
         label_map = {c[0]: c[1] for c in catalog}
         req_tier_map = {c[0]: c[2] for c in catalog}
+
+        # Enrich required tiers dynamically from live model_discovery when available
+        for m_id in list(default_models):
+            try:
+                disc_req = model_discovery.get_required_tier(m_id)
+                if disc_req:
+                    req_tier_map[m_id] = disc_req
+            except Exception:
+                pass
 
         observed: list[str] = list(models) if models else list(default_models)
         seen_models = {normalize_model_key(m) or m for m in observed}

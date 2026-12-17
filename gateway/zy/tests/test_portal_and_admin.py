@@ -100,7 +100,7 @@ def test_portal_sillytavern_only_and_mihomo_hardening_and_migration(tmp_path: Pa
         r_st = client.get("/api/portal/status")
         assert r_st.status_code == 200
         body = r_st.json()
-        assert [b["id"] for b in body["buckets"]] == ["4C", "4N", "4H", "Argon", "Pro", "Flash", "Image", "Veo"]
+        assert [b["id"] for b in body["buckets"]] == ["4C", "4N", "4H", "3.1-Pro", "3.8-Flash", "Flash-Lite", "Image", "Gemma"]
 
         # Manual key lookup works on portal
         r_lk = client.post("/api/portal/lookup-key", json={"key": key_row["key_value"]})

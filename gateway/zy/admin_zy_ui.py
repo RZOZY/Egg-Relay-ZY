@@ -75,7 +75,7 @@ ADMIN_ZY_HTML = r"""<!doctype html>
   .kpi .val { font-size: 1.3rem; font-weight: 700; margin-top: 4px; }
   .muted { color: var(--muted); font-size: 0.84rem; }
 
-  /* Interactive ? Tooltip */
+  /* Interactive ? Tooltip (rendered via fixed body portal #zyTipBox — never clipped by viewport or overflow) */
   .tip {
     position: relative; display: inline-flex; align-items: center; justify-content: center;
     width: 17px; height: 17px; border-radius: 50%; font-size: 11px; font-weight: 700;
@@ -83,16 +83,14 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     cursor: help; flex-shrink: 0; user-select: none;
   }
   .tip:hover, .tip:focus { color: #fcd34d; border-color: var(--accent); outline: none; }
-  .tip::after {
-    content: attr(data-tip);
-    position: absolute; left: 50%; bottom: calc(100% + 9px); transform: translateX(-50%) translateY(4px);
-    width: max-content; max-width: 290px; white-space: normal; text-align: left;
-    padding: 8px 11px; border-radius: 9px; font-size: 12px; font-weight: 400; line-height: 1.5;
-    color: #f8fafc; background: #020617; border: 1px solid rgba(245,158,11,0.42);
-    box-shadow: 0 10px 26px rgba(0,0,0,0.55); opacity: 0; pointer-events: none;
-    transition: opacity .15s, transform .15s; z-index: 200;
+  #zyTipBox {
+    position: fixed; left: -9999px; top: -9999px; width: max-content; max-width: 310px;
+    padding: 9px 12px; border-radius: 9px; font-size: 12.5px; font-weight: 400; line-height: 1.55;
+    color: #f8fafc; background: #020617; border: 1px solid rgba(245,158,11,0.48);
+    box-shadow: 0 12px 30px rgba(0,0,0,0.62); pointer-events: none;
+    opacity: 0; visibility: hidden; transition: opacity .12s ease; z-index: 9999; white-space: normal;
   }
-  .tip:hover::after, .tip:focus::after { opacity: 1; transform: translateX(-50%) translateY(0); }
+  #zyTipBox.show { opacity: 1; visibility: visible; }
 
   /* Buttons & Inputs */
   .btn {
@@ -261,19 +259,27 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     </div>
   </section>
 
-  <!-- ==================== 3. 模型与订阅规则表 ==================== -->
+  <!-- ==================== 3. 模型与订阅规则表（先看参考表，再调下方配额） ==================== -->
   <section id="tab-models" class="panel">
     <div class="page-head">
       <h2>
         🎛️ 模型配额与订阅规则
-        <span class="tip" tabindex="0" data-tip="上方设置群友在各 Google 模型家族上的每日公益默认次数（太平洋时间 00:00 自动刷新）；下方展示 Google AI Studio 不同订阅账号的真实权限、次数上限与 Token 上限。">?</span>
+        <span class="tip" tabindex="0" data-tip="先看上方 Google AI Studio 实时同步的模型权限、次数与 Token 上限参考表，再在下方按需调整群友每日公益默认配额（太平洋时间 00:00 自动刷新）。">?</span>
       </h2>
-      <button class="btn btn-ghost" onclick="loadModelsTab()">刷新</button>
+      <button class="btn btn-ghost" onclick="loadModelsTab()">🔄 同步实时模型</button>
     </div>
 
     <div class="card">
       <h3>
-        <span class="h-title">🥚 公益站每日默认配额桶 <span class="tip" tabindex="0" data-tip="默认 4C/4N/4H/Argon/Pro 各 25 次，Flash 50 次，Image 10 次，Veo 0（关闭）。点击任意卡片的「改额度」即可即时生效。">?</span></span>
+        <span class="h-title">📋 Google AI Studio 实时模型与订阅档位参考表 <span class="tip" tabindex="0" data-tip="自动对齐已登录账号从 Google AI Studio ListModels 拉取的真实在线模型（已剔除下线的 4A/Argon），展示各档位每日次数与 Token 上限。">?</span></span>
+        <span class="muted" id="liveModelCountBadge"></span>
+      </h3>
+      <div style="overflow-x:auto;"><table id="tierRefTable"></table></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span class="h-title">🥚 公益站每日默认配额桶（对照上方参考表调整） <span class="tip" tabindex="0" data-tip="默认 4C / 4N / 4H / 3.1-Pro 各 25 次，Flash / Flash-Lite / Gemma 各 50 次，Nano Banana 生图 10 次。点「改额度」即时生效。">?</span></span>
         <button class="btn btn-amber btn-sm" onclick="openModal('modalBucket')">➕ 新增/编辑模型桶</button>
       </h3>
       <div class="grid-4" id="bucketsGrid"></div>
@@ -281,9 +287,10 @@ ADMIN_ZY_HTML = r"""<!doctype html>
 
     <div class="card">
       <h3>
-        <span class="h-title">📋 Google AI Studio 各订阅档位能力参考表 <span class="tip" tabindex="0" data-tip="数据与上游 aistudio-api/config.yaml 保持同步。Pro 账号不可用 Carbon/Veo，Ultra 账号支持全系模型且拥有更高次数与 Token 上限。">?</span></span>
+        <span class="h-title">💳 外部 API / 赠金上游接口（预留） <span class="tip" tabindex="0" data-tip="以后若拿到 Google Cloud 赠金、Gemini API Key 或第三方 OpenAI 兼容额度，可直接接入独立上游池与账号池统一对外分发。">?</span></span>
+        <a class="btn btn-ghost btn-sm" href="/upstream/#/upstreams" target="_blank">打开独立上游管理 ↗</a>
       </h3>
-      <div style="overflow-x:auto;"><table id="tierRefTable"></table></div>
+      <div class="muted">当前使用个人 Pro / Ultra 账号池供电；独立 API / 赠金上游接口已就绪，需要时点击右侧即可接入。</div>
     </div>
   </section>
 
@@ -550,7 +557,7 @@ ADMIN_ZY_HTML = r"""<!doctype html>
       <div><label class="fld">4C 日额</label><input id="mk4C" type="number" value="25" /></div>
       <div><label class="fld">4N 日额</label><input id="mk4N" type="number" value="25" /></div>
       <div><label class="fld">4H 日额</label><input id="mk4H" type="number" value="25" /></div>
-      <div><label class="fld">Flash 日额</label><input id="mkFlash" type="number" value="50" /></div>
+      <div><label class="fld">3.8 Flash 日额</label><input id="mkFlash" type="number" value="50" /></div>
       <div><label class="fld">生命周期总次 (-1 不限)</label><input id="mkTotal" type="number" value="-1" /></div>
       <div>
         <label class="fld">有效期</label>
@@ -579,8 +586,8 @@ ADMIN_ZY_HTML = r"""<!doctype html>
       <div><label class="fld">4C 日额</label><input id="eu4C" type="number" value="25" /></div>
       <div><label class="fld">4N 日额</label><input id="eu4N" type="number" value="25" /></div>
       <div><label class="fld">4H 日额</label><input id="eu4H" type="number" value="25" /></div>
-      <div><label class="fld">Argon / Pro 日额</label><input id="euPro" type="number" value="25" /></div>
-      <div><label class="fld">Flash 日额</label><input id="euFlash" type="number" value="50" /></div>
+      <div><label class="fld">3.1 Pro 日额</label><input id="euPro" type="number" value="25" /></div>
+      <div><label class="fld">3.8 Flash / Lite 日额</label><input id="euFlash" type="number" value="50" /></div>
       <div><label class="fld">每分钟限速 (RPM)</label><input id="euRpm" type="number" value="10" /></div>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
@@ -594,7 +601,7 @@ ADMIN_ZY_HTML = r"""<!doctype html>
   <div class="modal">
     <h3><span>🎛️ 编辑模型配额桶</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalBucket')">✕</button></h3>
     <div class="grid-2" style="gap:10px;">
-      <div><label class="fld">桶 ID（如 4C / Flash）</label><input id="bkId" /></div>
+      <div><label class="fld">桶 ID（如 4C / 3.8-Flash）</label><input id="bkId" /></div>
       <div><label class="fld">展示名称</label><input id="bkName" /></div>
       <div><label class="fld">公益默认日额（0=关闭, -1=不限）</label><input id="bkLimit" type="number" value="25" /></div>
       <div><label class="fld">匹配关键词（逗号分隔）</label><input id="bkPatterns" /></div>
@@ -607,6 +614,7 @@ ADMIN_ZY_HTML = r"""<!doctype html>
 </div>
 
 <div class="toast" id="toast"></div>
+<div id="zyTipBox" role="tooltip"></div>
 
 <script>
 let CSRF = '';
@@ -772,7 +780,8 @@ async function createManualKey() {
       '4C': Number(document.getElementById('mk4C').value || 25),
       '4N': Number(document.getElementById('mk4N').value || 25),
       '4H': Number(document.getElementById('mk4H').value || 25),
-      'Flash': Number(document.getElementById('mkFlash').value || 50),
+      '3.8-Flash': Number(document.getElementById('mkFlash').value || 50),
+      'Flash-Lite': Number(document.getElementById('mkFlash').value || 50),
     },
     rpm_override: Number(document.getElementById('mkRpm').value || 10),
     total_limit: Number(document.getElementById('mkTotal').value || -1),
@@ -797,6 +806,7 @@ function openEditUser(did, name) {
 async function saveUserQuota() {
   const did = document.getElementById('euDiscordId').value;
   const proVal = Number(document.getElementById('euPro').value || 25);
+  const flashVal = Number(document.getElementById('euFlash').value || 50);
   try {
     await api(`/__zy/admin/discord-users/${did}`, {
       method: 'PATCH', headers: {'Content-Type':'application/json'},
@@ -805,8 +815,9 @@ async function saveUserQuota() {
           '4C': Number(document.getElementById('eu4C').value || 25),
           '4N': Number(document.getElementById('eu4N').value || 25),
           '4H': Number(document.getElementById('eu4H').value || 25),
-          'Argon': proVal, 'Pro': proVal,
-          'Flash': Number(document.getElementById('euFlash').value || 50),
+          '3.1-Pro': proVal,
+          '3.8-Flash': flashVal,
+          'Flash-Lite': flashVal,
         },
         custom_rpm_limit: Number(document.getElementById('euRpm').value || 10),
       })
@@ -853,16 +864,23 @@ async function loadModelsTab() {
       </div>
     `).join('');
 
-    const rows = (d.reference_rows || []).map(r => `<tr>
-      <td><b>${r.family}</b></td>
-      <td><span class="badge ${r.min_tier.includes('Ultra') ? 'b-ultra' : (r.min_tier.includes('Pro') ? 'b-info' : 'b-ok')}">${r.min_tier}</span></td>
-      <td class="muted">${r.free}</td>
-      <td class="muted">${r.plus}</td>
-      <td>${r.pro}</td>
-      <td><b>${r.ultra}</b></td>
-    </tr>`).join('');
+    if (d.live_model_count > 0) {
+      document.getElementById('liveModelCountBadge').textContent = `已与 AI Studio 同步 (${d.live_model_count} 个在线模型)`;
+    }
+    const rows = (d.reference_rows || []).map(r => {
+      const liveTag = r.live_discovered === true ? '<span class="badge b-ok" style="margin-left:6px;">在线</span>' :
+                      (r.live_discovered === false ? '<span class="badge b-dim" style="margin-left:6px;">未发现</span>' : '');
+      return `<tr>
+        <td><b>${r.family}</b>${liveTag}<div class="muted" style="font-size:0.74rem;">${r.model_id || ''}</div></td>
+        <td><span class="badge ${r.min_tier.includes('Ultra') ? 'b-ultra' : (r.min_tier.includes('Pro') ? 'b-info' : 'b-ok')}">${r.min_tier}</span></td>
+        <td class="muted">${r.free}</td>
+        <td class="muted">${r.plus}</td>
+        <td>${r.pro}</td>
+        <td><b>${r.ultra}</b></td>
+      </tr>`;
+    }).join('');
     document.getElementById('tierRefTable').innerHTML =
-      '<thead><tr><th>模型家族</th><th>最低订阅</th><th>Free</th><th>Plus</th><th>Pro</th><th>Ultra / 20X</th></tr></thead><tbody>' + rows + '</tbody>';
+      '<thead><tr><th>模型家族（实测在线）</th><th>最低订阅</th><th>Free</th><th>Plus</th><th>Pro</th><th>Ultra / 20X</th></tr></thead><tbody>' + rows + '</tbody>';
   } catch (e) { toast(e.message); }
 }
 function editBucket(b) {
@@ -1220,6 +1238,55 @@ async function closeWebLogin(callStop = true) {
     try { await api('/__zy/admin/weblogin/stop', { method: 'POST' }); } catch {}
   }
 }
+
+/* ==================== VIEWPORT-SAFE FLOATING ? TOOLTIP PORTAL ==================== */
+(function initFloatingTooltips() {
+  const box = document.getElementById('zyTipBox');
+  let activeTip = null;
+  function showTip(el) {
+    const text = el.getAttribute('data-tip');
+    if (!text) return;
+    activeTip = el;
+    box.textContent = text;
+    box.style.left = '0px';
+    box.style.top = '0px';
+    box.classList.add('show');
+    const r = el.getBoundingClientRect();
+    const bw = box.offsetWidth;
+    const bh = box.offsetHeight;
+    const pad = 10;
+    // Prefer below if near top edge, otherwise above unless not enough room
+    let top = (r.top < bh + 20) ? (r.bottom + 8) : (r.top - bh - 8);
+    if (top + bh > window.innerHeight - pad) top = Math.max(pad, r.top - bh - 8);
+    if (top < pad) top = pad;
+    let left = r.left + (r.width / 2) - (bw / 2);
+    if (left < pad) left = pad;
+    if (left + bw > window.innerWidth - pad) left = Math.max(pad, window.innerWidth - bw - pad);
+    box.style.left = Math.round(left) + 'px';
+    box.style.top = Math.round(top) + 'px';
+  }
+  function hideTip() {
+    activeTip = null;
+    box.classList.remove('show');
+    box.style.left = '-9999px';
+    box.style.top = '-9999px';
+  }
+  document.addEventListener('mouseover', e => {
+    const t = e.target && e.target.closest ? e.target.closest('.tip[data-tip]') : null;
+    if (t) showTip(t);
+  });
+  document.addEventListener('mouseout', e => {
+    if (activeTip && (!e.relatedTarget || !activeTip.contains(e.relatedTarget))) hideTip();
+  });
+  document.addEventListener('focusin', e => {
+    const t = e.target && e.target.closest ? e.target.closest('.tip[data-tip]') : null;
+    if (t) showTip(t);
+  });
+  document.addEventListener('focusout', e => {
+    if (activeTip) hideTip();
+  });
+  window.addEventListener('scroll', hideTip, true);
+})();
 
 initCsrf().then(loadAccountsTab);
 </script>

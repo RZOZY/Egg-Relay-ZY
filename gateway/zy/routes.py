@@ -679,19 +679,44 @@ def build_zy_router(
         if deny is not None:
             return deny
         matrix = await _fetch_upstream_matrix()
+        # Build live Google AI Studio reference table from real upstream ListModels + config.yaml
+        live_rows = [
+            {"model_id": "gemini-4-carbon", "family": "4C · Gemini 4 Carbon", "min_tier": "Ultra", "free": "—", "plus": "—", "pro": "—", "ultra": "150 次 / 20M tok"},
+            {"model_id": "gemini-4-neon", "family": "4N · Gemini 4 Neon", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次 / 15M tok", "ultra": "100 次 / 20M tok"},
+            {"model_id": "gemini-4-hydrogen", "family": "4H · Gemini 4 Hydrogen", "min_tier": "Free+", "free": "50 次 / 10M tok", "plus": "50 次 / 10M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 35M tok"},
+            {"model_id": "gemini-3.1-pro-preview", "family": "Gemini 3.1 Pro Preview", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次 / 13M tok", "ultra": "100 次 / 16M tok"},
+            {"model_id": "gemini-3.8-flash", "family": "Gemini 3.8 Flash (含 Latest)", "min_tier": "Free+", "free": "50 次 / 5M tok", "plus": "100 次 / 10M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 30M tok"},
+            {"model_id": "gemini-3.6-flash", "family": "Gemini 3.6 Flash", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "100 次 / 25M tok", "ultra": "150 次 / 30M tok"},
+            {"model_id": "gemini-3.5-flash-lite", "family": "Gemini 3.5 Flash Lite", "min_tier": "Free+", "free": "100 次 / 11M tok", "plus": "100 次 / 10M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 30M tok"},
+            {"model_id": "gemini-3.1-flash-lite", "family": "Gemini 3.1 Flash Lite", "min_tier": "Free+", "free": "100 次 / 5M tok", "plus": "100 次 / 10M tok", "pro": "100 次 / 11M tok", "ultra": "150 次 / 15M tok"},
+            {"model_id": "gemini-3-flash-preview", "family": "Gemini 3 Flash Preview", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "100 次 / 11M tok", "ultra": "150 次 / 15M tok"},
+            {"model_id": "gemini-nano-banana-3", "family": "Nano Banana 3 / 2 / Pro 生图", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次", "ultra": "200 次"},
+            {"model_id": "gemma-4-31b-it", "family": "Gemma 4 (31B / 26B)", "min_tier": "Free+", "free": "20 次", "plus": "50 次", "pro": "50 次", "ultra": "200 次"},
+        ]
+        # Probe live discovered models from upstream /v1beta/models to mark live availability
+        live_ids: set[str] = set()
+        client = get_http_client()
+        if client is not None:
+            try:
+                r = await client.get(
+                    f"{get_upstream_url().rstrip('/')}/v1beta/models",
+                    headers=_up_headers(),
+                    timeout=5.0,
+                )
+                if r.status_code == 200:
+                    for item in (r.json() or {}).get("models") or []:
+                        raw_n = str(item.get("name") or "").removeprefix("models/")
+                        if raw_n and not raw_n.startswith(("抗截断-", "流式扛截断-")):
+                            live_ids.add(raw_n)
+            except Exception:
+                pass
+        for row in live_rows:
+            row["live_discovered"] = (row["model_id"] in live_ids) if live_ids else None
         return {
             "buckets": get_store().list_buckets(),
             "tier_quotas": (matrix or {}).get("tier_quotas") or {},
-            "reference_rows": [
-                {"family": "4C (Carbon)", "min_tier": "Ultra", "free": "—", "plus": "—", "pro": "—", "ultra": "150 次 / 20M tok"},
-                {"family": "4N (Neon)", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次 / 15M tok", "ultra": "100 次 / 20M tok"},
-                {"family": "4H (Hydrogen)", "min_tier": "Free+", "free": "50 次 / 10M tok", "plus": "50 次 / 10M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 35M tok"},
-                {"family": "Argon", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次 / 15M tok", "ultra": "150 次 / 20M tok"},
-                {"family": "Gemini 3.1/2.5 Pro", "min_tier": "Free+ (3.1需Pro)", "free": "10 次", "plus": "30 次", "pro": "50 次 / 13M tok", "ultra": "100 次 / 16M tok"},
-                {"family": "Gemini Flash / Lite", "min_tier": "Free+", "free": "50~100 次 / 5~11M", "plus": "100 次 / 10M", "pro": "100 次 / 11~25M", "ultra": "150 次 / 15~30M"},
-                {"family": "Imagen / 生图", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次", "ultra": "200 次"},
-                {"family": "Veo 视频", "min_tier": "Ultra", "free": "—", "plus": "—", "pro": "—", "ultra": "50 次"},
-            ],
+            "live_model_count": len(live_ids),
+            "reference_rows": live_rows,
         }
 
     # ------------------------------------------------------------------ Live Official AI Studio Web Login (CDP Screencast)

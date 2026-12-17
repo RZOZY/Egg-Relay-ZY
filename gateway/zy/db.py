@@ -247,7 +247,10 @@ class ZyStore:
                     """
                 )
                 now = time.time()
-                # Seed default model buckets (4C=25, 4N=25, 4H=25)
+                # Clean up retired/hallucinated legacy default buckets (Argon/4A, Pro, Flash, Veo)
+                for retired_id in ("Argon", "Pro", "Flash", "Veo"):
+                    conn.execute("DELETE FROM model_buckets WHERE id = ?", (retired_id,))
+                # Seed default model buckets aligned with live Google AI Studio catalog
                 for b in DEFAULT_MODEL_BUCKETS:
                     conn.execute(
                         """

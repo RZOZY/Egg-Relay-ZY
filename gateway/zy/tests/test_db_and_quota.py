@@ -16,21 +16,21 @@ def test_default_buckets_and_model_matching(tmp_path: Path) -> None:
     store = ZyStore(tmp_path / "egg.db")
     buckets = store.list_buckets()
     ids = [b["id"] for b in buckets]
-    assert ids == ["4C", "4N", "4H", "Argon", "Pro", "Flash", "Image", "Veo"]
+    assert ids == ["4C", "4N", "4H", "3.1-Pro", "3.8-Flash", "Flash-Lite", "Image", "Gemma"]
     by_id = {b["id"]: b["default_daily_limit"] for b in buckets}
     assert by_id["4C"] == 25 and by_id["4N"] == 25 and by_id["4H"] == 25
-    assert by_id["Flash"] == 50 and by_id["Image"] == 10 and by_id["Veo"] == 0
+    assert by_id["3.8-Flash"] == 50 and by_id["Image"] == 10 and by_id["Gemma"] == 50
 
     assert normalize_base_model("models/pg-gemini-4-carbon-high") == "gemini-4-carbon"
     assert normalize_base_model("流式扛截断-gemini-4-neon-xhigh") == "gemini-4-neon"
     assert resolve_bucket("gemini-4-carbon-high", buckets) == "4C"
     assert resolve_bucket("pg-gemini-4-neon-medium", buckets) == "4N"
     assert resolve_bucket("models/gemini-4-hydrogen-low", buckets) == "4H"
-    assert resolve_bucket("gemini-argon-preview", buckets) == "Argon"
-    assert resolve_bucket("gemini-3.1-pro-preview", buckets) == "Pro"
-    assert resolve_bucket("gemini-2.5-flash", buckets) == "Flash"
-    assert resolve_bucket("imagen-4", buckets) == "Image"
-    assert resolve_bucket("veo-3", buckets) == "Veo"
+    assert resolve_bucket("gemini-3.1-pro-preview", buckets) == "3.1-Pro"
+    assert resolve_bucket("gemini-3.8-flash", buckets) == "3.8-Flash"
+    assert resolve_bucket("gemini-3.5-flash-lite", buckets) == "Flash-Lite"
+    assert resolve_bucket("gemini-nano-banana-3", buckets) == "Image"
+    assert resolve_bucket("gemma-4-31b-it", buckets) == "Gemma"
 
     assert is_model_allowed("gemini-4-carbon-high", ["4C"], buckets) is True
     assert is_model_allowed("gemini-4-neon-low", ["4C"], buckets) is False

@@ -315,7 +315,7 @@ def _default_config() -> dict[str, object]:
             "profiles": [
                 {
                     "name": "image_models",
-                    "match": {"contains": ["image", "imagen"]},
+                    "match": {"contains": ["image", "imagen", "nano-banana"]},
                     "is_image_model": True,
                     "disable_safety_settings": True,
                 },
@@ -376,7 +376,7 @@ def _default_config() -> dict[str, object]:
                 "required_tiers": ["Ultra", "Ultra_20X"],
             },
             "pro_required": {
-                "contains": ["argon", "neon", "image", "imagen", "gemini-3.1-pro"],
+                "contains": ["neon", "nano-banana", "image", "imagen", "gemini-3.1-pro"],
                 "required_tiers": ["Pro", "Ultra", "Ultra_20X"],
             },
         },
@@ -430,13 +430,8 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 50,
                     "daily_token_limit": 15_000_000,
                 },
-                "argon_models": {
-                    "match": {"contains": ["argon"]},
-                    "daily_limit": 50,
-                    "daily_token_limit": 15_000_000,
-                },
                 "image_models": {
-                    "match": {"contains": ["image", "imagen"]},
+                    "match": {"contains": ["image", "imagen", "nano-banana"]},
                     "daily_limit": 50,
                 },
                 "flash_11m_models": {
@@ -467,18 +462,13 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 100,
                     "daily_token_limit": 20_000_000,
                 },
-                "argon_models": {
-                    "match": {"contains": ["argon"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 20_000_000,
-                },
                 "carbon_models": {
                     "match": {"contains": ["carbon"]},
                     "daily_limit": 150,
                     "daily_token_limit": 20_000_000,
                 },
                 "image_models": {
-                    "match": {"contains": ["image", "imagen"]},
+                    "match": {"contains": ["image", "imagen", "nano-banana"]},
                     "daily_limit": 200,
                 },
                 "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},
@@ -510,18 +500,13 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 100,
                     "daily_token_limit": 20_000_000,
                 },
-                "argon_models": {
-                    "match": {"contains": ["argon"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 20_000_000,
-                },
                 "carbon_models": {
                     "match": {"contains": ["carbon"]},
                     "daily_limit": 150,
                     "daily_token_limit": 20_000_000,
                 },
                 "image_models": {
-                    "match": {"contains": ["image", "imagen"]},
+                    "match": {"contains": ["image", "imagen", "nano-banana"]},
                     "daily_limit": 200,
                 },
                 "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},

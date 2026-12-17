@@ -8,7 +8,7 @@ from typing import Any
 DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
     {
         "id": "4C",
-        "display_name": "4C (Carbon · Ultra)",
+        "display_name": "4C · Gemini 4 Carbon (Ultra)",
         "match_patterns": ["carbon", "4c", "4-c", "gemini-4-carbon"],
         "default_daily_limit": 25,
         "enabled": True,
@@ -16,7 +16,7 @@ DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
     },
     {
         "id": "4N",
-        "display_name": "4N (Neon · Pro+)",
+        "display_name": "4N · Gemini 4 Neon (Pro+)",
         "match_patterns": ["neon", "4n", "4-n", "gemini-4-neon"],
         "default_daily_limit": 25,
         "enabled": True,
@@ -24,49 +24,49 @@ DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
     },
     {
         "id": "4H",
-        "display_name": "4H (Hydrogen)",
+        "display_name": "4H · Gemini 4 Hydrogen (Free+)",
         "match_patterns": ["hydrogen", "4h", "4-h", "gemini-4-hydrogen"],
         "default_daily_limit": 25,
         "enabled": True,
         "sort_order": 30,
     },
     {
-        "id": "Argon",
-        "display_name": "Argon (Pro+)",
-        "match_patterns": ["argon"],
+        "id": "3.1-Pro",
+        "display_name": "Gemini 3.1 Pro (Pro+)",
+        "match_patterns": ["3.1-pro", "3-pro-preview", "pro-latest"],
         "default_daily_limit": 25,
         "enabled": True,
         "sort_order": 40,
     },
     {
-        "id": "Pro",
-        "display_name": "Gemini Pro (3.1/2.5)",
-        "match_patterns": ["3.1-pro", "3-pro", "2.5-pro", "-pro"],
-        "default_daily_limit": 25,
+        "id": "3.8-Flash",
+        "display_name": "Gemini 3.8 / 3.6 / 3 Flash",
+        "match_patterns": ["3.8-flash", "3.7-flash", "3.6-flash", "3-flash-preview", "flash-latest"],
+        "default_daily_limit": 50,
         "enabled": True,
         "sort_order": 50,
     },
     {
-        "id": "Flash",
-        "display_name": "Gemini Flash / Lite",
-        "match_patterns": ["flash-lite", "flash"],
+        "id": "Flash-Lite",
+        "display_name": "Gemini 3.5 / 3.1 Flash Lite",
+        "match_patterns": ["flash-lite", "3.5-flash-lite", "3.1-flash-lite"],
         "default_daily_limit": 50,
         "enabled": True,
         "sort_order": 60,
     },
     {
         "id": "Image",
-        "display_name": "Imagen / 生图 (Pro+)",
-        "match_patterns": ["imagen", "image"],
+        "display_name": "Nano Banana 生图 (Pro+)",
+        "match_patterns": ["nano-banana", "flash-image", "pro-image", "imagen"],
         "default_daily_limit": 10,
         "enabled": True,
         "sort_order": 70,
     },
     {
-        "id": "Veo",
-        "display_name": "Veo 视频 (Ultra)",
-        "match_patterns": ["veo", "omni"],
-        "default_daily_limit": 0,
+        "id": "Gemma",
+        "display_name": "Gemma 4 开源模型 (Free+)",
+        "match_patterns": ["gemma-"],
+        "default_daily_limit": 50,
         "enabled": True,
         "sort_order": 80,
     },
@@ -120,15 +120,20 @@ def resolve_bucket(model: str | None, buckets: list[dict[str, Any]] | None = Non
         patterns = [str(p).strip().lower() for p in (bucket.get("match_patterns") or []) if str(p).strip()]
         if norm in patterns:
             return bid
-    # Pass 2: token / substring match
+    # Pass 2: longest substring match (more specific patterns like 'flash-lite' or 'flash-image' win)
+    best_bid = ""
+    best_len = -1
     for bucket in ordered:
         bid = str(bucket.get("id") or "").strip()
         if not bid:
             continue
         patterns = [str(p).strip().lower() for p in (bucket.get("match_patterns") or []) if str(p).strip()]
         for pat in patterns:
-            if pat in norm:
-                return bid
+            if pat in norm and len(pat) > best_len:
+                best_len = len(pat)
+                best_bid = bid
+    if best_bid:
+        return best_bid
     return "other"
 
 
