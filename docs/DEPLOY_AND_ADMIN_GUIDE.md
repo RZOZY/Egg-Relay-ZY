@@ -118,36 +118,41 @@ docker compose up -d --build gateway
 | `GATEWAY_MODEL_ERR_WINDOW` | 连续报错统计窗口（秒） | `120` |
 | `GATEWAY_MODEL_COOLDOWN_SEC` | 触发熔断后的冷却禁用时长（秒） | `300` |
 
-### 5. InstaBox 云端部署与自动保活（免买 VPS 方案）
+### 5. InstaBox 云端部署与固定时间重启（免买 VPS 方案）
 
 InstaBox 支持两种部署方式：
 - **方式 A（混合模式，推荐抗风控）**：`aistudio-api` 跑在本地电脑（住宅 IP），InstaBox 只跑 `gateway` + `cloudflared`，通过 Tailscale 互通。
 - **方式 B（纯 InstaBox 一体模式）**：把 `aistudio-api`、`gateway`（`GATEWAY_UPSTREAM=http://127.0.0.1:8080`）和 `cloudflared` 全放进 InstaBox `/data/relay/` 启动；此时 Cookie 仍可在本地 Edge 用 `extension/edge-cookie-sync` 扩展（将扩展「网关地址」指向 InstaBox 暴露的 `8080` 地址，或点「复制 Cookie JSON」粘贴进 `aistudio-api` 账号管理）一键导入。
 
-如果云端使用 **InstaBox**（免费容器实例），需要注意 InstaBox 有两条默认限制：
-1. **30 分钟无请求自动休眠**；
-2. **单次连续运行时长上限（通常 120 分钟）**。
+> **关于 InstaBox 免费套餐规则的说明（重要）**：
+> InstaBox 免费沙盒有 `30 分钟无活动休眠` 与 `单次最长运行 120 分钟` 限制，且服务条款第 `2(e)(ii)` 条**禁止运行持续保活脚本/定时 Ping 人为阻止沙盒进入空闲**（触发后平台会发邮件警告并在 24 小时后自动暂停沙箱）。
+> 因此本仓库已全面移除定时 Ping 探活与连续轮询续命，改用 **`keeper/instabox_scheduler.py` 固定时间重启沙箱**：仅在设定的固定时间点唤醒/重启一次沙盒并执行 `/data/relay/start.sh`，其余时段零轮询、零 Ping，允许沙盒自然空闲休眠。如需 7×24 小时不间断在线，建议使用自有 VPS 或 InstaBox 付费套餐。
 
-仓库内已自带完整的保活与自动续期脚本，**无需一直挂着浏览器网页**，按下面配置即可全自动运行：
+按下面配置即可全自动按固定时间运行：
 
 1. **InstaBox 持久化目录（`/data/relay/`）**：
    - 将仓库中的 `gateway/`（`gateway.py`、`admin_ui.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`requirements.txt` 与 `scripts/linux/start.sh`（放置为 `/data/relay/start.sh`），连同 `cloudflared/` 与 `tailscale-state/` 放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
-   - `/data/relay/start.sh` 会自动按顺序检测并拉起：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py` → `cloudflared tunnel ... run`。
-2. **本地保活守护配置（`.env`）**：
+   - 确保沙盒内**未运行**任何定时 `keep-alive` / `curl` 循环保活脚本；`/data/relay/start.sh` 只会按顺序幂等拉起业务进程：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py` → `cloudflared tunnel ... run`。
+2. **本地定时重启配置（`.env`）**：
    在仓库根目录 `.env` 中填入：
    ```env
    INSTABOX_API_KEY=<你的 InstaBox API Key (ibk_...)>
    INSTABOX_MACHINE_ID=<你的实例 ID (m_...)>
-   RELAY_PING_URL=https://admin.你的域名.com/login
-   RELAY_PROXY_URL=http://127.0.0.1:7897   # 可选，访问公网/InstaBox API 用本地代理
+   # 模式 1（默认推荐）：每日固定时刻重启并拉起服务（24 小时制，其余时间允许自然休眠）
+   INSTABOX_RESTART_TIMES=09:00,14:00,20:00
+   # 模式 2（可选）：按固定间隔重启（例如 4h、120m、7200s；填写后覆盖上面的时刻表）
+   INSTABOX_RESTART_INTERVAL=
+   RELAY_PROXY_URL=http://127.0.0.1:7897   # 可选，访问 InstaBox API 用本地代理
    ```
+   > 提示：如果不希望常驻后台守护进程，也可以用系统的 `cron` / Windows 任务计划程序在固定时间执行单次命令：
+   > `python keeper/instabox_scheduler.py --once`
 3. **Windows 一键后台启动**（[scripts/windows/start-relay.ps1](../scripts/windows/start-relay.ps1)）：
-   - 运行后会无窗口后台拉起：
+   - 运行后会无窗口后台拉起（并自动清理可能残留的旧版 `instabox_keepalive.py` 进程）：
      1. **Tailscale**；
      2. **`keeper/ts_forward.py`**：把 Tailscale IP 的 `8080` 端口转发到本机 `127.0.0.1:8080`（让云端能连上本机 `aistudio-api`）；
-     3. **`keeper/instabox_keepalive.py`**：
-        - 每 **10 分钟**（`KEEPALIVE_PING_INTERVAL=600`）检测云端 `gateway` 与 `cloudflared` 存活并 Ping 公网入口，防止 30 分钟空闲休眠；
-        - 动态读取 `runStartedAt + maxRunMinutes`，在到达运行时长上限前 **6 分钟**（`KEEPALIVE_RENEW_BEFORE=360`）主动执行 `pause -> resume -> /data/relay/start.sh`，自动重置计时器，实现 24 小时不间断运行。
+     3. **`keeper/instabox_scheduler.py`**：
+        - 仅在到达 `INSTABOX_RESTART_TIMES`（或每隔 `INSTABOX_RESTART_INTERVAL`）时调用一次 InstaBox API：`running` 执行重启（`pause -> resume` 或 `restart`），`paused`/`stopped` 执行恢复启动，就绪后执行一次 `/data/relay/start.sh`；
+        - 两次固定时间之间完全休眠等待，**不发任何公网 Ping、不轮询机器状态、不在沙盒内执行周期性探测命令**。
 
 ### 6. 配置 Cloudflare Tunnel（公网 HTTPS 入口）
 1. 将固定隧道流量指向 `http://127.0.0.1:3001`。

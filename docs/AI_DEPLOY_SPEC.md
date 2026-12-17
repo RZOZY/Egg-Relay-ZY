@@ -1,6 +1,6 @@
 # AI 中转站全栈复现蓝图（AI-Executable Deployment Spec）
 
-> **用途**：本文档面向另一位 AI 工程代理，提供从零复现整套「本地住宅上游 + 云端中转站 + 内网穿透 + 抗截断 + 自动保活」系统的完整技术规格、文件结构、核心代码契约、避坑规则与验收清单。所有密钥、域名与设备 IP 均以 `<PLACEHOLDER>` 脱敏。
+> **用途**：本文档面向另一位 AI 工程代理，提供从零复现整套「本地住宅上游 + 云端中转站 + 内网穿透 + 抗截断 + 固定时间重启」系统的完整技术规格、文件结构、核心代码契约、避坑规则与验收清单。所有密钥、域名与设备 IP 均以 `<PLACEHOLDER>` 脱敏。
 
 ---
 
@@ -21,8 +21,8 @@
    ▼
 [Home Node: Windows PC]
    ├─ tailscale          <HOME_TS_IP>    (--unattended 模式常驻)
-   ├─ ts-forward-8080.py <HOME_TS_IP>:8080 ──▶ 127.0.0.1:8080
-   ├─ instabox-keepalive.py               (Ping 防 30m 休眠 + 120m 上限前 pause/resume)
+   ├─ ts_forward.py     <HOME_TS_IP>:8080 ──▶ 127.0.0.1:8080
+   ├─ instabox_scheduler.py               (按固定时间重启/拉起沙箱，不进行高频保活 Ping)
    └─ aistudio-api       127.0.0.1:8080
         ├─ Cookie 账号池 ──▶ 本地住宅代理 (如 http://127.0.0.1:17897) ──▶ Google AI Studio
         └─ 独立上游模块  ──▶ 直连/系统网络 (按前缀路由 + 独立并发信号量) ──▶ 第三方 OpenAI 上游
@@ -121,7 +121,7 @@
    ```
 
 3. **Windows 无窗口独立进程拉起模板（脱离宿主 Job Object）**：
-   所有本地常驻进程（`aistudio-api`、`ts-forward-8080.py`、`instabox-keepalive.py`）均用 `Win32_Process.Create` + `ShowWindow = 0` + `pythonw.exe` 启动，避免 IDE/终端重启连带杀掉子进程，且桌面无黑框：
+   所有本地常驻进程（`aistudio-api`、`keeper/ts_forward.py`、`keeper/instabox_scheduler.py`）均用 `Win32_Process.Create` + `ShowWindow = 0` + `pythonw.exe` 启动，避免 IDE/终端重启连带杀掉子进程，且桌面无黑框：
    ```powershell
    $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
    Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
@@ -189,15 +189,17 @@ ingress:
 
 ---
 
-## 5. InstaBox 免费版保活与上限自动续期（`instabox-keepalive.py`）
+## 5. InstaBox 免费版固定时间重启与拉起（`keeper/instabox_scheduler.py`）
 
-InstaBox 免费实例存在两条硬限制：`autoSuspendAfterSeconds: 1800`（30 分钟无活动休眠）与 `maxRunMinutes: 120`（单次最长运行 2 小时）。守护脚本逻辑：
-1. **每 60 秒轮询 `GET /v1/machines/{id}`**：
-   - 若 `state != "running"` 或 `runtime.ready != true`：按状态调用 `POST /resume`（`paused`/`suspended`）或 `POST /start`（`stopped`/`off`），等待 `ready=true` 后 `exec` 执行 `bash /data/relay/start.sh`；
-   - 动态计算剩余时间：`remaining = (runStartedAt + maxRunMinutes) - now`；当 `remaining <= 360s`（提前 6 分钟），主动执行 **`POST /pause` → 等待 `paused` → `POST /resume`（重置 `runStartedAt`）→ `exec bash /data/relay/start.sh`**。
-2. **每 600 秒（10 分钟）主动探活**：
-   - 通过 `exec` 检查 `:3001/__gateway/health` 以及已配置的 `aistudio-api` / `cloudflared` / `tailscale status`（任一缺失即自动跑 `/data/relay/start.sh`）；
-   - 请求 `https://admin.<YOUR_DOMAIN>/login` 验证公网链路并刷新活跃计时。
+InstaBox 免费实例存在 `autoSuspendAfterSeconds: 1800`（30 分钟无活动休眠）与 `maxRunMinutes: 120` 限制，且服务条款第 `2(e)(ii)` 条禁止人为通过连续保活/Ping 阻止沙盒空闲。调度脚本采用**固定时间重启**策略代替高频保活：
+1. **调度模式（二选一，非执行时段完全静默休眠，零轮询/零 Ping）**：
+   - **每日固定时刻（默认）**：`INSTABOX_RESTART_TIMES=09:00,14:00,20:00`，按本地/指定时区（`INSTABOX_SCHEDULE_TZ`）计算下一次触发时刻后直接 `sleep` 等待；
+   - **固定周期重启（可选）**：设置 `INSTABOX_RESTART_INTERVAL`（如 `4h`、`120m`、`7200s`）时优先按固定间隔重启；
+   - **单次触发模式**：支持 `python keeper/instabox_scheduler.py --once` 供系统 `cron` 或任务计划程序调用。
+2. **重启与拉起动作**：
+   - 到达固定时间时查询一次 `GET /v1/machines/{id}`；若在 `cooldownUntil` 中则等待冷却；
+   - 若 `state == "running"`，执行 `POST /pause` → 等待 `paused`/`stopped` → `POST /resume`（若设置 `INSTABOX_RESTART_ACTION=restart` 则优先调 `/restart`，404/405 自动降级 `pause -> resume`）；若为 `paused`/`suspended`/`stopped`/`off` 则直接 `resume`/`start`；
+   - 等待 `state == "running"` 且 `runtime.ready == true` 后，执行一次 `exec bash /data/relay/start.sh` 拉起各服务，随后直接休眠至下一个固定时刻。
 
 ---
 

@@ -68,16 +68,24 @@ if ($tsHost -eq '100.x.y.z') {
 
 $ibKey = [Environment]::GetEnvironmentVariable('INSTABOX_API_KEY', 'Process')
 $ibMid = [Environment]::GetEnvironmentVariable('INSTABOX_MACHINE_ID', 'Process')
+
+# 自动停止可能仍在后台运行的旧版持续保活进程（防止触发 InstaBox 免费套餐条款限制）
+$legacyKeepalive = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_keepalive.py*' }
+if ($legacyKeepalive) {
+    $legacyKeepalive | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Write-Host '[3/3] 已停止旧版 instabox_keepalive 进程' -ForegroundColor Yellow
+}
+
 if ([string]::IsNullOrWhiteSpace($ibKey) -or [string]::IsNullOrWhiteSpace($ibMid) -or $ibKey -like 'ibk_your_*' -or $ibMid -like 'm_your_*') {
-    Write-Host '[3/3] 未配置 InstaBox 凭据，跳过 InstaBox 保活守护' -ForegroundColor Yellow
+    Write-Host '[3/3] 未配置 InstaBox 凭据，跳过 InstaBox 定时重启守护' -ForegroundColor Yellow
 } else {
-    $ka = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_keepalive.py*' }
-    if (-not $ka) {
+    $sched = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Where-Object { $_.CommandLine -like '*instabox_scheduler.py*' }
+    if (-not $sched) {
         Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-            CommandLine = "`"$pyw`" `"$root\keeper\instabox_keepalive.py`""
+            CommandLine = "`"$pyw`" `"$root\keeper\instabox_scheduler.py`""
             CurrentDirectory = $root
             ProcessStartupInformation = $si
         } | Out-Null
     }
-    Write-Host '[3/3] InstaBox 保活守护已就绪' -ForegroundColor Green
+    Write-Host '[3/3] InstaBox 固定时间重启守护已就绪' -ForegroundColor Green
 }

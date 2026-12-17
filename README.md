@@ -70,9 +70,9 @@ docker compose up -d --build
    - 兼容 Gemini 原生（`/v1beta`）与 OpenAI 协议（`/v1/chat/completions`、`/v1/models`），支持 `流式扛截断-` 与 `抗截断-` 防截断、多账号分模型独立轮换、思考深度与联网搜索控制、独立 OpenAI 兼容上游（`/upstreams`）。
 3. **Edge Cookie 全自动同步扩展 (`extension/edge-cookie-sync/`)**：
    - 读取 `HttpOnly` 关键 Cookie，支持多账号探测导入、静默刷新与 90 分钟无冷却预保活。
-4. **混合组网与 InstaBox 保活 (`keeper/` & `scripts/`)**：
+4. **混合组网与 InstaBox 定时重启 (`keeper/` & `scripts/`)**：
    - `keeper/ts_forward.py`：用户态异步端口转发（默认 `TS_FORWARD_HOST=auto` 自动识别 Tailscale IPv4，无需管理员权限）；
-   - `keeper/instabox_keepalive.py`：定时探活防 30 分钟休眠，并在到达运行时长上限前自动 `pause → resume → start.sh` 续期。
+   - `keeper/instabox_scheduler.py`：**固定时间重启与拉起沙箱**（替代持续 Ping / 高频轮询保活），支持每日固定时刻表（`INSTABOX_RESTART_TIMES`）、固定间隔（`INSTABOX_RESTART_INTERVAL`）或 `--once` 单次触发；非触发时段零轮询、零 Ping，允许免费沙盒自然空闲休眠以符合 InstaBox 服务条款。
 
 ---
 
