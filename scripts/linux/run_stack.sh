@@ -63,11 +63,16 @@ cmd="${1:-status}"
 case "$cmd" in
   start)
     echo "=== 启动 Egg-Relay-ZY 全栈 ==="
+    if [ ! -f "$ROOT_DIR/data/aistudio/config.yaml" ] && [ -f "$ROOT_DIR/aistudio-api/config.yaml" ]; then
+      cp "$ROOT_DIR/aistudio-api/config.yaml" "$ROOT_DIR/data/aistudio/config.yaml"
+    fi
     if [ -x "$ROOT_DIR/bin/mihomo" ]; then
       start_one mihomo "$ROOT_DIR/bin/mihomo" -d "$ROOT_DIR/data/mihomo"
     fi
     if [ -f "$ROOT_DIR/aistudio-api/main.py" ]; then
-      start_one aistudio bash -c "cd '$ROOT_DIR/aistudio-api' && exec '$ROOT_DIR/.venv/bin/python' main.py"
+      AI_PY="$ROOT_DIR/aistudio-api/.venv/bin/python"
+      [ -x "$AI_PY" ] || AI_PY="$ROOT_DIR/.venv/bin/python"
+      start_one aistudio bash -c "cd '$ROOT_DIR/aistudio-api' && exec '$AI_PY' main.py server --port '${AISTUDIO_PORT}'"
     fi
     start_one gateway "$ROOT_DIR/.venv/bin/python" "$ROOT_DIR/gateway/gateway.py"
     if [ -x "$ROOT_DIR/bin/cloudflared" ]; then

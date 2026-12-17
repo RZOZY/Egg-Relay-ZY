@@ -54,8 +54,13 @@ if [ ! -f "$ROOT_DIR/.env" ]; then
   RAND_PORTAL="$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
   sed -i "s|^GATEWAY_ADMIN_PASSWORD=.*|GATEWAY_ADMIN_PASSWORD=${RAND_ADMIN}|" "$ROOT_DIR/.env"
   sed -i "s|^AISTUDIO_WEB_PASSWORD=.*|AISTUDIO_WEB_PASSWORD=${RAND_UP_PW}|" "$ROOT_DIR/.env"
+  sed -i "s|^GATEWAY_UPSTREAM_API_KEY=.*|GATEWAY_UPSTREAM_API_KEY=${RAND_UP_PW}|" "$ROOT_DIR/.env"
   sed -i "s|^GATEWAY_ADMIN_PORTAL_TOKEN=.*|GATEWAY_ADMIN_PORTAL_TOKEN=${RAND_PORTAL}|" "$ROOT_DIR/.env"
   echo "✅ 已自动生成 .env（管理密码与私密入口令牌已写入 .env）"
+fi
+
+if [ ! -f "$ROOT_DIR/data/aistudio/config.yaml" ] && [ -f "$ROOT_DIR/aistudio-api/config.yaml" ]; then
+  cp "$ROOT_DIR/aistudio-api/config.yaml" "$ROOT_DIR/data/aistudio/config.yaml"
 fi
 
 "$ROOT_DIR/.venv/bin/python" -c "
