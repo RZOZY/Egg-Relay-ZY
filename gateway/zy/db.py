@@ -291,7 +291,22 @@ class ZyStore:
                         now,
                     ),
                 )
-                # Default system settings
+                # Sync any newly added default buckets into existing default tier without overwriting admin edits
+                trow = conn.execute(
+                    "SELECT bucket_limits_json FROM quota_tiers WHERE id = 'default'"
+                ).fetchone()
+                if trow is not None:
+                    cur_bmap = _json_loads(trow["bucket_limits_json"], {})
+                    changed_bmap = False
+                    for bk, bv in default_bucket_map.items():
+                        if bk not in cur_bmap:
+                            cur_bmap[bk] = bv
+                            changed_bmap = True
+                    if changed_bmap:
+                        conn.execute(
+                            "UPDATE quota_tiers SET bucket_limits_json=?, updated_at=? WHERE id='default'",
+                            (_json_dumps(cur_bmap), now),
+                        )
                 default_settings = {
                     "site_title": "Egg-Relay-ZY 公益发鸡蛋站",
                     "site_announcement": "欢迎来到公益站！请先通过 Discord 验证目标服务器成员身份领取专属鸡蛋 Key，每日太平洋时间 00:00 自动刷新。",

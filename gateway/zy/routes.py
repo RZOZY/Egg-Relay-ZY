@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import time
+import zipfile
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -483,6 +486,147 @@ def build_zy_router(
             return JSONResponse({"detail": "client not ready"}, status_code=503)
         delays = await mihomo_mgr.test_nodes_delay(client)
         return {"ok": True, "delays": delays}
+
+    # ------------------------------------------------------------------ Native Upstream Account Pool & Extension Download
+
+    def _up_headers() -> dict[str, str]:
+        hdrs: dict[str, str] = {"X-Relay-Source": "egg-relay-zy"}
+        tok = get_upstream_admin_token()
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        return hdrs
+
+    @router.get("/__zy/admin/accounts")
+    async def admin_list_accounts(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        try:
+            r_acc = await client.get(
+                f"{get_upstream_url().rstrip('/')}/api/accounts",
+                headers=_up_headers(),
+                timeout=5.0,
+            )
+            r_rot = await client.get(
+                f"{get_upstream_url().rstrip('/')}/rotation",
+                headers=_up_headers(),
+                timeout=5.0,
+            )
+            accounts = r_acc.json() if r_acc.status_code == 200 else []
+            rot_accounts = (r_rot.json() or {}).get("accounts") or {} if r_rot.status_code == 200 else {}
+            if isinstance(accounts, list):
+                for a in accounts:
+                    if isinstance(a, dict):
+                        st = rot_accounts.get(str(a.get("id") or "")) or {}
+                        a["session_expired"] = bool(st.get("session_expired", False))
+                        a["today_total_requests"] = int(st.get("today_total_requests") or 0)
+                        a["today_total_tokens"] = int(st.get("today_total_tokens") or 0)
+                        a["cooldown_remaining"] = int(st.get("cooldown_remaining") or 0)
+            return {"ok": True, "accounts": accounts}
+        except Exception as exc:
+            return JSONResponse({"detail": f"连接上游账号池失败: {exc}"}, status_code=502)
+
+    @router.post("/__zy/admin/accounts/probe-import")
+    async def admin_probe_import_accounts(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        cookies_raw = str((body or {}).get("cookies") or "").strip()
+        name_prefix = str((body or {}).get("name_prefix") or "Google Account").strip()
+        if not cookies_raw:
+            return JSONResponse({"detail": "请先粘贴 Cookie 内容"}, status_code=400)
+        try:
+            r = await client.post(
+                f"{get_upstream_url().rstrip('/')}/api/accounts/probe-import",
+                headers=_up_headers(),
+                json={"cookies": cookies_raw, "name_prefix": name_prefix},
+                timeout=35.0,
+            )
+            data = r.json() if r.content else {}
+            return JSONResponse(data, status_code=r.status_code)
+        except Exception as exc:
+            return JSONResponse({"detail": f"导入探测失败: {exc}"}, status_code=502)
+
+    @router.post("/__zy/admin/accounts/{account_id}/action")
+    async def admin_account_action(request: Request, account_id: str) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        action = str((body or {}).get("action") or "").strip()
+        base = get_upstream_url().rstrip("/")
+        try:
+            if action == "toggle":
+                r = await client.post(f"{base}/api/accounts/{account_id}/toggle", headers=_up_headers(), timeout=10.0)
+            elif action == "detect_tier":
+                r = await client.post(f"{base}/api/accounts/{account_id}/detect-tier", headers=_up_headers(), timeout=20.0)
+            elif action == "rotate_cookies":
+                r = await client.post(f"{base}/api/accounts/{account_id}/rotate-cookies", headers=_up_headers(), timeout=20.0)
+            elif action == "clear_cooldown":
+                r = await client.post(
+                    f"{base}/rotation/clear-cooldown",
+                    headers=_up_headers(),
+                    json={"account_id": account_id},
+                    timeout=10.0,
+                )
+            elif action == "delete":
+                r = await client.delete(f"{base}/api/accounts/{account_id}", headers=_up_headers(), timeout=10.0)
+            else:
+                return JSONResponse({"detail": f"不支持的操作: {action}"}, status_code=400)
+            return JSONResponse(r.json() if r.content else {"ok": r.status_code < 400}, status_code=r.status_code)
+        except Exception as exc:
+            return JSONResponse({"detail": f"上游操作失败: {exc}"}, status_code=502)
+
+    @router.get("/__zy/admin/extension/download")
+    async def admin_download_extension(request: Request) -> Response:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        ext_dir = Path(__file__).resolve().parents[2] / "extension" / "edge-cookie-sync"
+        if not ext_dir.is_dir():
+            return JSONResponse({"detail": "未找到内置浏览器插件目录"}, status_code=404)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(ext_dir.rglob("*")):
+                if item.is_file():
+                    arc = f"egg-relay-cookie-sync/{item.relative_to(ext_dir).as_posix()}"
+                    zf.write(item, arcname=arc)
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="egg-relay-cookie-sync-extension.zip"'},
+        )
+
+    @router.get("/__zy/admin/tier-reference")
+    async def admin_tier_reference(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        matrix = await _fetch_upstream_matrix()
+        return {
+            "buckets": get_store().list_buckets(),
+            "tier_quotas": (matrix or {}).get("tier_quotas") or {},
+            "reference_rows": [
+                {"family": "4C (Carbon)", "min_tier": "Ultra", "free": "—", "plus": "—", "pro": "—", "ultra": "150 次 / 20M tok"},
+                {"family": "4N (Neon)", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次 / 15M tok", "ultra": "100 次 / 20M tok"},
+                {"family": "4H (Hydrogen)", "min_tier": "Free+", "free": "50 次 / 10M tok", "plus": "50 次 / 10M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 35M tok"},
+                {"family": "Argon", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次 / 15M tok", "ultra": "150 次 / 20M tok"},
+                {"family": "Gemini 3.1/2.5 Pro", "min_tier": "Free+ (3.1需Pro)", "free": "10 次", "plus": "30 次", "pro": "50 次 / 13M tok", "ultra": "100 次 / 16M tok"},
+                {"family": "Gemini Flash / Lite", "min_tier": "Free+", "free": "50~100 次 / 5~11M", "plus": "100 次 / 10M", "pro": "100 次 / 11~25M", "ultra": "150 次 / 15~30M"},
+                {"family": "Imagen / 生图", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次", "ultra": "200 次"},
+                {"family": "Veo 视频", "min_tier": "Ultra", "free": "—", "plus": "—", "pro": "—", "ultra": "50 次"},
+            ],
+        }
 
     # ------------------------------------------------------------------ Ops & Migration Backup
 

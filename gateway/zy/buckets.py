@@ -8,7 +8,7 @@ from typing import Any
 DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
     {
         "id": "4C",
-        "display_name": "4C (Carbon)",
+        "display_name": "4C (Carbon · Ultra)",
         "match_patterns": ["carbon", "4c", "4-c", "gemini-4-carbon"],
         "default_daily_limit": 25,
         "enabled": True,
@@ -16,7 +16,7 @@ DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
     },
     {
         "id": "4N",
-        "display_name": "4N (Neon)",
+        "display_name": "4N (Neon · Pro+)",
         "match_patterns": ["neon", "4n", "4-n", "gemini-4-neon"],
         "default_daily_limit": 25,
         "enabled": True,
@@ -29,6 +29,46 @@ DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
         "default_daily_limit": 25,
         "enabled": True,
         "sort_order": 30,
+    },
+    {
+        "id": "Argon",
+        "display_name": "Argon (Pro+)",
+        "match_patterns": ["argon"],
+        "default_daily_limit": 25,
+        "enabled": True,
+        "sort_order": 40,
+    },
+    {
+        "id": "Pro",
+        "display_name": "Gemini Pro (3.1/2.5)",
+        "match_patterns": ["3.1-pro", "3-pro", "2.5-pro", "-pro"],
+        "default_daily_limit": 25,
+        "enabled": True,
+        "sort_order": 50,
+    },
+    {
+        "id": "Flash",
+        "display_name": "Gemini Flash / Lite",
+        "match_patterns": ["flash-lite", "flash"],
+        "default_daily_limit": 50,
+        "enabled": True,
+        "sort_order": 60,
+    },
+    {
+        "id": "Image",
+        "display_name": "Imagen / 生图 (Pro+)",
+        "match_patterns": ["imagen", "image"],
+        "default_daily_limit": 10,
+        "enabled": True,
+        "sort_order": 70,
+    },
+    {
+        "id": "Veo",
+        "display_name": "Veo 视频 (Ultra)",
+        "match_patterns": ["veo", "omni"],
+        "default_daily_limit": 0,
+        "enabled": True,
+        "sort_order": 80,
     },
 ]
 

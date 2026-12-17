@@ -1175,22 +1175,36 @@ class AccountRotator:
         return dict(self._model_cursor)
 
     def get_quota_matrix(self, models: list[str] | None = None) -> dict[str, object]:
-        """生成「账号 × 模型」实时配额效用矩阵，直观监控各账号不同模型是否均衡消耗。"""
+        """生成「账号 × 全系列模型」实时配额效用矩阵（含次数上限、Token 上限与订阅档位准入）。"""
+        from aistudio_api.infrastructure.account.cookie_parser import (
+            normalize_benefit_tier,
+        )
         from aistudio_api.infrastructure.gateway.model_defaults import (
             get_configured_rotator_settings,
+            get_configured_tier_quotas,
             resolve_tier_quota_limits,
         )
+        from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
         rot_cfg = get_configured_rotator_settings()
         strategy = str(rot_cfg.get("strategy") or "quota_balanced").strip().lower()
         current_la = get_pacific_date_key()
         now = time.time()
 
-        default_models = [
-            "gemini-4-carbon",
-            "gemini-4-neon",
-            "gemini-4-hydrogen",
+        catalog = [
+            ("gemini-4-carbon", "4C Carbon", "Ultra"),
+            ("gemini-4-neon", "4N Neon", "Pro"),
+            ("gemini-4-hydrogen", "4H Hydrogen", "Free"),
+            ("gemini-argon", "Argon", "Pro"),
+            ("gemini-3.1-pro", "3.1 Pro", "Pro"),
+            ("gemini-3-flash-preview", "3 Flash", "Free"),
+            ("imagen-4", "Imagen", "Pro"),
+            ("veo-3", "Veo", "Ultra"),
         ]
+        default_models = [c[0] for c in catalog]
+        label_map = {c[0]: c[1] for c in catalog}
+        req_tier_map = {c[0]: c[2] for c in catalog}
+
         observed: list[str] = list(models) if models else list(default_models)
         seen_models = {normalize_model_key(m) or m for m in observed}
         for acc in self._store.list_accounts():
@@ -1202,10 +1216,39 @@ class AccountRotator:
                 if mk not in seen_models:
                     observed.append(mk)
                     seen_models.add(mk)
+                    label_map.setdefault(mk, mk)
+
+        def _tier_allows(model_name: str, tier_str: str) -> tuple[bool, str]:
+            norm_tier = normalize_benefit_tier(tier_str).lower()
+            try:
+                allowed_by_disc = model_discovery.is_model_allowed_for_tier(model_name, tier_str)
+            except Exception:
+                allowed_by_disc = True
+            req_t = req_tier_map.get(model_name, "")
+            if not req_t:
+                try:
+                    req_t = model_discovery.get_required_tier(model_name) or "Free"
+                except Exception:
+                    req_t = "Free"
+            if req_t == "Ultra" and norm_tier not in ("ultra", "ultra_20x"):
+                return False, "Ultra"
+            if req_t == "Pro" and norm_tier not in ("pro", "ultra", "ultra_20x"):
+                return False, "Pro"
+            return bool(allowed_by_disc), req_t or "Free"
 
         rows: list[dict[str, object]] = []
         pool_totals: dict[str, dict[str, object]] = {
-            m: {"used": 0, "limit": 0, "remaining": 0, "available_accounts": 0, "cooling_accounts": 0}
+            m: {
+                "label": label_map.get(m, m),
+                "required_tier": req_tier_map.get(m, "Free"),
+                "used": 0,
+                "limit": 0,
+                "remaining": 0,
+                "tokens_used": 0,
+                "token_limit": 0,
+                "available_accounts": 0,
+                "cooling_accounts": 0,
+            }
             for m in observed
         }
 
@@ -1217,31 +1260,52 @@ class AccountRotator:
             for m in observed:
                 norm_m = normalize_model_key(m) or m
                 m_st = st.daily_models.get(norm_m)
+                supported, req_tier = _tier_allows(norm_m, tier_str)
                 lim = resolve_tier_quota_limits(tier_str, norm_m)
                 used = int(m_st.requests) if m_st else 0
-                daily_lim = max(1, int(lim.daily_limit))
-                rem = max(0, daily_lim - used)
-                rem_pct = round((rem / daily_lim) * 100.0, 1)
+                tok_used = int(m_st.total_tokens) if m_st else 0
+                daily_lim = max(1, int(lim.daily_limit)) if supported else 0
+                tok_lim = int(lim.daily_token_limit or 0) if supported else 0
+                rem = max(0, daily_lim - used) if supported else 0
+                rem_pct = round((rem / max(1, daily_lim)) * 100.0, 1) if supported else 0.0
+                tok_rem_pct = (
+                    round((max(0, tok_lim - tok_used) / max(1, tok_lim)) * 100.0, 1)
+                    if (supported and tok_lim > 0)
+                    else None
+                )
                 cd_rem = (
                     max(0, int(m_st.cooldown_until - now))
                     if m_st and m_st.cooldown_until > now
                     else 0
                 )
-                acc_avail = bool(acc.enabled and not st.session_expired and st.restricted_until <= now and cd_rem == 0)
+                acc_avail = bool(
+                    supported
+                    and acc.enabled
+                    and not st.session_expired
+                    and st.restricted_until <= now
+                    and cd_rem == 0
+                )
                 cells[m] = {
+                    "supported": supported,
+                    "required_tier": req_tier,
                     "used": used,
                     "limit": daily_lim,
                     "remaining": rem,
                     "remaining_pct": rem_pct,
+                    "tokens_used": tok_used,
+                    "token_limit": tok_lim,
+                    "token_remaining_pct": tok_rem_pct,
                     "cooldown_remaining": cd_rem,
                     "drip_mode": bool(m_st.drip_mode) if m_st else False,
                     "available": acc_avail,
                 }
-                if acc.enabled and not st.session_expired:
+                if supported and acc.enabled and not st.session_expired:
                     pt = pool_totals[m]
                     pt["used"] = int(pt["used"]) + used
                     pt["limit"] = int(pt["limit"]) + daily_lim
                     pt["remaining"] = int(pt["remaining"]) + (rem if cd_rem == 0 else 0)
+                    pt["tokens_used"] = int(pt["tokens_used"]) + tok_used
+                    pt["token_limit"] = int(pt["token_limit"]) + tok_lim
                     if cd_rem == 0 and st.restricted_until <= now:
                         pt["available_accounts"] = int(pt["available_accounts"]) + 1
                     else:
@@ -1251,6 +1315,7 @@ class AccountRotator:
                 {
                     "account_id": acc.id,
                     "name": acc.name or acc.email or acc.id,
+                    "email": acc.email or "",
                     "tier": tier_str,
                     "enabled": bool(acc.enabled),
                     "session_expired": bool(st.session_expired),
@@ -1261,12 +1326,20 @@ class AccountRotator:
                 }
             )
 
+        tier_ref: dict[str, object] = {}
+        try:
+            tier_ref = get_configured_tier_quotas()
+        except Exception:
+            tier_ref = {}
+
         return {
             "strategy": strategy,
             "pt_date": current_la,
             "models": observed,
+            "model_labels": label_map,
             "accounts": rows,
             "pool_totals": pool_totals,
+            "tier_quotas": tier_ref,
         }
 
     def record_success(

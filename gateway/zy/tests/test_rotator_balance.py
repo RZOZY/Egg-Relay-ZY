@@ -107,11 +107,15 @@ tier_quotas:
     picked_h = asyncio.run(rotator.get_next_account(model="gemini-4-hydrogen"))
     assert picked_h is not None and picked_h.id in ("acc_pro", "acc_ultra")
 
-    # Verify Quota Matrix output
+    # Verify Quota Matrix output (including tier gating and token limits)
     matrix = rotator.get_quota_matrix()
     assert matrix["strategy"] == "quota_balanced"
     assert len(matrix["accounts"]) == 2
     pro_row = next(r for r in matrix["accounts"] if r["account_id"] == "acc_pro")
+    ultra_row = next(r for r in matrix["accounts"] if r["account_id"] == "acc_ultra")
+    assert pro_row["models"]["gemini-4-carbon"]["supported"] is False
+    assert pro_row["models"]["gemini-4-carbon"]["required_tier"] == "Ultra"
+    assert ultra_row["models"]["gemini-4-carbon"]["supported"] is True
     assert pro_row["models"]["gemini-4-neon"]["used"] == 11  # 10 success + 1 rate_limited
     assert pro_row["models"]["gemini-4-neon"]["available"] is False
     assert pro_row["models"]["gemini-4-hydrogen"]["available"] is True
