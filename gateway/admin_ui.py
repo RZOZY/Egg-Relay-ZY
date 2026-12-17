@@ -649,14 +649,23 @@ async function loadFriend() {
     const urls = acc.admin_urls || [];
     const bindHint = acc.bind_host === '127.0.0.1'
       ? '当前仅绑定 127.0.0.1（仅本机可访问；如需局域网/Tailscale/VPS IP 访问，请将 .env 中的 GATEWAY_HOST 或 GATEWAY_BIND_HOST 改为 0.0.0.0）'
-      : `当前监听 ${acc.bind_host}:${acc.port}，本机 / 局域网 / Tailscale / VPS IP 均可直接进入（无需 Cloudflare 域名）`;
-    const quickAdminText = acc.quick_allow_admin
-      ? (acc.quick_url ? `${acc.quick_url}/admin（已开启无域名临时隧道后台访问）` : '已允许通过临时隧道访问后台（生成临时域名后可用）')
-      : '默认关闭（保护朋友地址不暴露后台；如无自有域名需远程进后台，可在 .env 设 GATEWAY_QUICK_ALLOW_ADMIN=1）';
+      : `当前监听 ${acc.bind_host}:${acc.port}，本机 / 局域网 / Tailscale / VPS IP / 沙盒预览域名均可直接进入（无需 Cloudflare 域名）`;
+    const portalHtml = acc.quick_portal_url
+      ? `<div class="row" style="justify-content:space-between;padding:6px 10px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px">
+           <div><span class="tag ok" style="margin-right:6px">私密公网后台</span><span class="mono">${esc(acc.quick_portal_url)}</span></div>
+           <button class="btn js-copy-portal" style="padding:4px 10px;font-size:12px">复制</button>
+         </div>`
+      : '';
+    const quickAdminText = acc.quick_portal_url
+      ? `已自动启用私密后台路径（${acc.portal_path}）：仅通过上方私密地址可进入登录，朋友访问 /login 或 /admin 仍为 404`
+      : (acc.quick_allow_admin
+          ? '已开启全局临时隧道后台访问（生成临时域名后可用 /login 进入）'
+          : `私密后台路径：${acc.portal_path || '/portal-...'}（生成临时域名后可免自有域名公网直达后台，朋友访问 /admin 仍为 404）`);
     abox.innerHTML = `
       <div style="margin-bottom:10px"><strong>管理员控制台直连入口（不用 CF 域名也能进）</strong></div>
       <div style="font-size:12px;color:var(--muted);margin-bottom:10px">${esc(bindHint)}</div>
       <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px">
+        ${portalHtml}
         ${urls.map((u, idx) => `
           <div class="row" style="justify-content:space-between;padding:6px 10px;background:#f8fafc;border:1px solid var(--border);border-radius:8px">
             <span class="mono">${esc(u)}</span>
@@ -667,6 +676,15 @@ async function loadFriend() {
         临时隧道后台权限：${esc(quickAdminText)}<br>
         通过本控制台左侧「本地反代 (aistudio-api)」即可一站式管理上游账号池与模型，无需单独暴露 8080 端口。
       </div>`;
+    if (abox.querySelector('.js-copy-portal')) {
+      abox.querySelector('.js-copy-portal').addEventListener('click', (ev) => {
+        const b = ev.currentTarget;
+        navigator.clipboard.writeText(acc.quick_portal_url).then(() => {
+          b.textContent = '已复制';
+          setTimeout(() => { b.textContent = '复制'; }, 1200);
+        });
+      });
+    }
     abox.querySelectorAll('.js-copy-admin').forEach(btn => {
       const target = urls[Number(btn.dataset.idx)];
       if (!target) return;

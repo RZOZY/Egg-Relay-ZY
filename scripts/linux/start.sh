@@ -95,15 +95,31 @@ if [ -d "$RELAY_DIR/aistudio-api" ] && { [ "${START_AISTUDIO:-0}" = "1" ] || [[ 
   fi
 fi
 
+DEFAULT_GW_HOST="${GATEWAY_BIND_HOST:-}"
+if [ -z "$DEFAULT_GW_HOST" ]; then
+  if [ ! -f "$RELAY_DIR/cloudflared/config.yml" ]; then
+    DEFAULT_GW_HOST="0.0.0.0"
+  else
+    DEFAULT_GW_HOST="127.0.0.1"
+  fi
+fi
+GW_BIND_HOST="${GATEWAY_HOST:-$DEFAULT_GW_HOST}"
+
+mkdir -p "$RELAY_DIR/cloudflared"
+QUICK_URL_FILE="${GATEWAY_QUICK_URL_FILE:-$RELAY_DIR/cloudflared/current-url.txt}"
+QUICK_LOG_FILE="${GATEWAY_QUICK_LOG_FILE:-$RELAY_DIR/cloudflared/quick-gw.log}"
+
 if ! pgrep -f "$GW_DIR/gateway.py" >/dev/null 2>&1; then
-  echo "[start] 正在启动 Egg Relay 网关 (:$GW_PORT -> $GW_UPSTREAM)..."
+  echo "[start] 正在启动 Egg Relay 网关 (${GW_BIND_HOST}:$GW_PORT -> $GW_UPSTREAM)..."
   cd "$GW_DIR"
-  GATEWAY_HOST="${GATEWAY_HOST:-127.0.0.1}" \
+  GATEWAY_HOST="$GW_BIND_HOST" \
   GATEWAY_PORT="$GW_PORT" \
   GATEWAY_UPSTREAM="$GW_UPSTREAM" \
   GATEWAY_UPSTREAM_API_KEY="${GATEWAY_UPSTREAM_API_KEY:-${AISTUDIO_WEB_PASSWORD:-}}" \
   GATEWAY_UPSTREAM_ADMIN_PASSWORD="${GATEWAY_UPSTREAM_ADMIN_PASSWORD:-${AISTUDIO_WEB_PASSWORD:-}}" \
   GATEWAY_QUICK_ALLOW_ADMIN="${GATEWAY_QUICK_ALLOW_ADMIN:-0}" \
+  GATEWAY_QUICK_URL_FILE="$QUICK_URL_FILE" \
+  GATEWAY_QUICK_LOG_FILE="$QUICK_LOG_FILE" \
   GATEWAY_DOMAIN_SUFFIX="${GATEWAY_DOMAIN_SUFFIX:-.${DOMAIN}}" \
   nohup "$VENV_PY" "$GW_DIR/gateway.py" \
     >"$GW_DIR/gw.out.log" 2>"$GW_DIR/gw.err.log" &
@@ -116,10 +132,75 @@ elif command -v cloudflared >/dev/null 2>&1; then
   CF_BIN="$(command -v cloudflared)"
 fi
 
-if [ -n "$CF_BIN" ] && [ -f "$RELAY_DIR/cloudflared/config.yml" ] && ! pgrep -f "run $TUNNEL_NAME" >/dev/null 2>&1; then
-  rm -f "$RELAY_DIR/cloudflared/named.log"
-  nohup "$CF_BIN" tunnel \
-    --config "$RELAY_DIR/cloudflared/config.yml" \
-    --logfile "$RELAY_DIR/cloudflared/named.log" \
-    run "$TUNNEL_NAME" >/dev/null 2>&1 &
+if [ -n "$CF_BIN" ] && [ -f "$RELAY_DIR/cloudflared/config.yml" ]; then
+  if ! pgrep -f "run $TUNNEL_NAME" >/dev/null 2>&1; then
+    rm -f "$RELAY_DIR/cloudflared/named.log"
+    nohup "$CF_BIN" tunnel \
+      --config "$RELAY_DIR/cloudflared/config.yml" \
+      --logfile "$RELAY_DIR/cloudflared/named.log" \
+      run "$TUNNEL_NAME" >/dev/null 2>&1 &
+  fi
+elif [ -n "$CF_BIN" ] && [ "${AUTO_QUICK_TUNNEL:-1}" != "0" ]; then
+  if ! pgrep -f "tunnel --url http://127.0.0.1:${GW_PORT}" >/dev/null 2>&1; then
+    echo "[start] 未检测到自定义域名隧道，自动拉起 Cloudflare Quick Tunnel..."
+    rm -f "$QUICK_LOG_FILE" "$QUICK_URL_FILE"
+    nohup "$CF_BIN" tunnel \
+      --url "http://127.0.0.1:${GW_PORT}" \
+      --logfile "$QUICK_LOG_FILE" \
+      --protocol http2 \
+      --edge-ip-version 4 \
+      --no-autoupdate >/dev/null 2>&1 &
+    for _ in $(seq 1 24); do
+      qurl="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$QUICK_LOG_FILE" 2>/dev/null | head -n1 || true)"
+      if [ -n "$qurl" ]; then
+        printf '%s\n' "$qurl" > "$QUICK_URL_FILE"
+        break
+      fi
+      sleep 0.5
+    done
+  fi
 fi
+
+for _ in $(seq 1 10); do
+  if curl -sf "http://127.0.0.1:${GW_PORT}/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+PORTAL_TOKEN="${GATEWAY_ADMIN_PORTAL_TOKEN:-}"
+if [ -z "$PORTAL_TOKEN" ] && [ -f "$GW_DIR/cache/.admin_portal_token" ]; then
+  PORTAL_TOKEN="$(tr -d ' \r\n' < "$GW_DIR/cache/.admin_portal_token")"
+fi
+
+TS_IP=""
+if command -v tailscale >/dev/null 2>&1; then
+  TS_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+fi
+
+QUICK_URL=""
+if [ -f "$QUICK_URL_FILE" ]; then
+  QUICK_URL="$(tr -d ' \r\n' < "$QUICK_URL_FILE")"
+fi
+
+echo "------------------------------------------------------------"
+echo "[start] Egg Relay 已就绪 (监听 ${GW_BIND_HOST}:${GW_PORT})"
+if [ -n "$TS_IP" ]; then
+  echo "[start] Tailscale 统一管理面板: http://${TS_IP}:${GW_PORT}/admin"
+fi
+if [ -f "$RELAY_DIR/cloudflared/config.yml" ] && [ "$DOMAIN" != "example.com" ]; then
+  echo "[start] 自定义域名管理面板: https://admin.${DOMAIN}/admin"
+fi
+if [ -n "$QUICK_URL" ]; then
+  echo "[start] 朋友 API 地址: ${QUICK_URL}/v1"
+  if [ -n "$PORTAL_TOKEN" ]; then
+    echo "[start] 私密公网管理入口: ${QUICK_URL}/portal-${PORTAL_TOKEN}"
+  fi
+fi
+echo "[start] 本机/端口转发入口: http://127.0.0.1:${GW_PORT}/login (InstaBox 端口预览域名也可直接打开 /login)"
+if [ -n "${GATEWAY_ADMIN_PASSWORD:-}" ]; then
+  echo "[start] 管理员密码: 已由 .env GATEWAY_ADMIN_PASSWORD 指定"
+elif [ -f "$GW_DIR/cache/.admin_password" ]; then
+  echo "[start] 自动生成管理员密码文件: $GW_DIR/cache/.admin_password (查看: cat \"$GW_DIR/cache/.admin_password\")"
+fi
+echo "------------------------------------------------------------"

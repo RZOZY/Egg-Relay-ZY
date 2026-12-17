@@ -247,6 +247,7 @@ async def _startup() -> None:
         print("[gateway] admin quota topped up: %d user(s)" % topped, flush=True)
     if not (os.getenv("GATEWAY_ADMIN_PASSWORD") or "").strip():
         _admin_password()
+    _admin_portal_token()
 
 
 @app.on_event("shutdown")
@@ -349,18 +350,22 @@ def _quick_host() -> str:
     return url[len("https://"):].lower() if url else ""
 
 
-def _quick_guard(host: str, method: str, normalized: str) -> JSONResponse | None:
+def _quick_guard(
+    host: str, method: str, normalized: str, request: Request | None = None
+) -> JSONResponse | None:
     """临时域名隔离：只认当前那一个，默认只放行 /v1/*。
 
     旧的 quick tunnel 地址在换新后立即 404，避免朋友继续用废链接，
-    也避免有人拿它访问管理后台路径（除非显式开启 GATEWAY_QUICK_ALLOW_ADMIN=1）。
+    也避免有人拿它访问管理后台路径（除非已通过私密入口完成登录或开启 GATEWAY_QUICK_ALLOW_ADMIN=1）。
     """
     if not host.endswith(".trycloudflare.com"):
         return None
     current = _quick_host()
     if current and host != current:
         return _slug_reject("该临时地址已失效，请向管理员获取最新地址。")
-    if QUICK_ALLOW_ADMIN:
+    if QUICK_ALLOW_ADMIN or (request is not None and _admin_cookie_ok(request)):
+        return None
+    if normalized.startswith("portal-"):
         return None
     if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
         return _slug_reject("该地址只提供 /v1 API 服务。")
@@ -702,7 +707,7 @@ async def list_models(request: Request) -> Response:
         _allowed = _allowed_slug()
         if _allowed and _slug != _allowed:
             return _slug_reject("该地址已失效，请向管理员获取最新地址。")
-    _quick = _quick_guard(_host, request.method, "v1/models")
+    _quick = _quick_guard(_host, request.method, "v1/models", request)
     if _quick is not None:
         return _quick
 
@@ -862,9 +867,10 @@ f.onsubmit=async function(e){
   if(!pw.value){msg.textContent='请输入密码';msg.className='msg err';return;}
   sb.disabled=true;sb.textContent='登录中...';
   try{
+    var pm=location.pathname.match(/^\\/portal-([A-Za-z0-9_-]+)/);
     var r=await fetch('/__gateway/login',{method:'POST',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({password:pw.value})});
+      body:JSON.stringify({password:pw.value,portal:pm?pm[1]:''})});
     var j=await r.json().catch(function(){return {};});
     if(r.ok&&j.success){
       msg.textContent='登录成功，正在进入...';msg.className='msg ok';
@@ -894,13 +900,15 @@ def _is_literal_ip(host: str) -> bool:
         return False
 
 
-def _is_admin_entry(request: Request) -> bool:
+def _is_admin_entry(request: Request, *, check_cookie: bool = True) -> bool:
     host = _host_of(request)
     if host.endswith(".trycloudflare.com"):
-        if not QUICK_ALLOW_ADMIN:
-            return False
         current = _quick_host()
-        return not current or host == current
+        if current and host != current:
+            return False
+        if QUICK_ALLOW_ADMIN:
+            return True
+        return check_cookie and _admin_cookie_ok(request)
     if not _is_public(request):
         if host in ("127.0.0.1", "localhost", "::1") or _is_literal_ip(host):
             return True
@@ -909,13 +917,51 @@ def _is_admin_entry(request: Request) -> bool:
             if not slug or slug == ADMIN_SLUG:
                 return True
     slug = _slug_of(host)
-    return slug == ADMIN_SLUG or host == DOMAIN_SUFFIX.lstrip(".")
+    if slug == ADMIN_SLUG or host == DOMAIN_SUFFIX.lstrip("."):
+        return True
+    # 未配置自定义多子域名规则（DOMAIN_SUFFIX 为默认 .example.com）时，
+    # 允许 InstaBox 等沙盒平台分配的非 IP 预览域名进入管理登录页（仍强制密码登录）
+    if (
+        DOMAIN_SUFFIX == ".example.com"
+        and host
+        and host not in ("127.0.0.1", "localhost", "::1")
+        and not _is_literal_ip(host)
+        and not host.endswith(".example.com")
+    ):
+        return True
+    return False
+
+
+def _is_portal_login_allowed(request: Request) -> bool:
+    host = _host_of(request)
+    if host.endswith(".trycloudflare.com"):
+        current = _quick_host()
+        return not current or host == current
+    slug = _slug_of(host)
+    if slug and slug != ADMIN_SLUG:
+        return False
+    return _is_admin_entry(request, check_cookie=False) or (
+        _is_public(request) and not _is_literal_ip(host) and host not in ("127.0.0.1", "localhost", "::1")
+    )
 
 
 @app.get("/login")
 async def custom_login_page(request: Request) -> Response:
     if not _is_admin_entry(request):
         return JSONResponse({"error": "not found"}, status_code=404)
+    return HTMLResponse(LOGIN_HTML, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/portal-{portal_token}")
+@app.get("/portal-{portal_token}/login")
+async def portal_login_page(request: Request, portal_token: str) -> Response:
+    if not _is_portal_login_allowed(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    expected = _admin_portal_token()
+    if not portal_token or not hmac.compare_digest(portal_token.strip(), expected):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if _admin_cookie_ok(request):
+        return RedirectResponse(url="/admin", status_code=302)
     return HTMLResponse(LOGIN_HTML, headers={"Cache-Control": "no-store"})
 
 
@@ -1040,10 +1086,40 @@ def _admin_password() -> str:
     return gen
 
 
+def _admin_portal_token() -> str:
+    env_tok = (os.getenv("GATEWAY_ADMIN_PORTAL_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    tok_file = cache_store.storage_path().parent / ".admin_portal_token"
+    try:
+        if tok_file.is_file():
+            raw = tok_file.read_text(encoding="utf-8").strip()
+            if raw:
+                return raw
+    except Exception:
+        pass
+    gen = secrets.token_hex(8)
+    try:
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(gen, encoding="utf-8")
+        print(f"[gateway] generated private admin portal path: /portal-{gen}", flush=True)
+    except Exception:
+        pass
+    return gen
+
+
 @app.post("/__gateway/login")
 async def gateway_login(request: Request) -> Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
+
+    portal = str((body or {}).get("portal") or "").strip()
+    portal_ok = bool(portal and hmac.compare_digest(portal, _admin_portal_token()))
     if not _is_admin_entry(request):
-        return JSONResponse({"error": "not found"}, status_code=404)
+        if not (portal_ok and _is_portal_login_allowed(request)):
+            return JSONResponse({"error": "not found"}, status_code=404)
 
     ip = _client_ip(request)
     wait = _login_blocked(ip)
@@ -1054,12 +1130,7 @@ async def gateway_login(request: Request) -> Response:
             "rate_limit_error",
         )
 
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
-
-    pwd = str(body.get("password") or "")
+    pwd = str((body or {}).get("password") or "")
     if not pwd:
         return JSONResponse({"success": False, "message": "请输入密码"}, status_code=400)
 
@@ -2569,6 +2640,8 @@ async def gateway_access_info(request: Request) -> Any:
             admin_urls.append(u)
 
     quick_url = _read_quick_url()
+    portal_path = f"/portal-{_admin_portal_token()}"
+    quick_portal_url = f"{quick_url}{portal_path}" if quick_url else ""
     return {
         "success": True,
         "bind_host": bind_host,
@@ -2580,6 +2653,8 @@ async def gateway_access_info(request: Request) -> Any:
         "domain_suffix": DOMAIN_SUFFIX,
         "admin_slug": ADMIN_SLUG,
         "quick_url": quick_url,
+        "portal_path": portal_path,
+        "quick_portal_url": quick_portal_url,
         "quick_allow_admin": QUICK_ALLOW_ADMIN,
         "upstream": UPSTREAM,
     }
@@ -3007,7 +3082,7 @@ async def my_quota_page(request: Request) -> Response:
         allowed = _allowed_slug()
         if allowed and slug != allowed:
             return _slug_reject("该地址已失效，请向管理员获取最新地址。")
-    reject = _quick_guard(host, "GET", "my")
+    reject = _quick_guard(host, "GET", "my", request)
     if reject is not None:
         return reject
     return HTMLResponse(MY_QUOTA_HTML, headers={"Cache-Control": "no-store"})
@@ -3021,7 +3096,7 @@ async def my_quota_api(request: Request) -> Response:
         allowed = _allowed_slug()
         if allowed and slug != allowed:
             return _slug_reject("该地址已失效，请向管理员获取最新地址。")
-    reject = _quick_guard(host, "POST", "__gateway/my-quota")
+    reject = _quick_guard(host, "POST", "__gateway/my-quota", request)
     if reject is not None:
         return reject
     try:
@@ -3269,7 +3344,7 @@ async def proxy(request: Request, path: str) -> Response:
             return _slug_reject("该地址只提供 /v1 API 服务。")
 
     # ---------- 临时域名（*.trycloudflare.com）：只认当前那一个，且只放行 /v1 ----------
-    reject = _quick_guard(host, method, normalized)
+    reject = _quick_guard(host, method, normalized, request)
     if reject is not None:
         return reject
 

@@ -28,12 +28,16 @@ docker compose up -d --build
 2. **导入 Google AI Studio 账号 Cookie**：
    - 在本地浏览器安装仓库自带 Edge 扩展 **`extension/edge-cookie-sync/`**（开启 Edge 开发者模式 →「加载解压缩的扩展」），即可全自动获取并同步 Google AI Studio 登录 Cookie（含 `HttpOnly` 凭据）；也可在统一控制台「本地反代 → 账号池与 Cookie」中手动粘贴 Cookie JSON。
 
-### 不用 Cloudflare 域名，怎么进入管理面板？
+### 放进 InstaBox / 不用 Cloudflare 域名，怎么打开管理面板？
 
-不用买域名也不影响管理，直接按以下任一方式进入 **`http://<地址>:3001/admin`**：
-1. **本机直接访问**：`http://127.0.0.1:3001/admin`。
-2. **局域网 / Tailscale 私网 / VPS 公网 IP 访问**：将 `.env` 中的 `GATEWAY_BIND_HOST=0.0.0.0`（原生运行同时设 `GATEWAY_HOST=0.0.0.0`），然后用 `http://<Tailscale IP 或 局域网/公网 IP>:3001/admin` 访问即可（进入后可在左侧直接管理上游，**无需额外暴露 `8080` 端口**）。
-3. **仅通过临时隧道（`*.trycloudflare.com`）远程管理**：如没有自有域名和 Tailscale，需通过临时隧道公网进后台，可在 `.env` 中设置 `GATEWAY_QUICK_ALLOW_ADMIN=1` 后重启网关（默认 `0` 关闭，避免朋友地址暴露后台入口）。
+不用买域名、也不用配置 `cloudflared/config.yml`，部署进 InstaBox（或任意云主机/Docker）后有三种零域名方式打开统一管理面板：
+1. **私密临时公网入口（最省事，无需额外工具）**：在沙盒内执行 `bash scripts/linux/start.sh` 后，若未检测到 `cloudflared/config.yml`，脚本会自动以 `0.0.0.0:3001` 启动网关并拉起 Cloudflare Quick Tunnel，终端会直接打印管理员私密地址与初始密码文件路径：
+   - 管理员私密入口：`https://xxx.trycloudflare.com/portal-<随机令牌>`（登录后自动写入管理 Cookie，即可直接进入完整 `/admin` 与内嵌 `aistudio-api` 面板）
+   - 朋友 API 地址：`https://xxx.trycloudflare.com/v1`（未登录的朋友访问 `/login`、`/admin`、`/upstream` 一律返回 `404`，管理台不会暴露给朋友）
+2. **Tailscale 内网直连（长期固定推荐）**：开启 Tailscale 后，`start.sh` 会同步输出 `http://<Tailscale IP>:3001/admin`，任意设备连接同一个 Tailscale 网络即可直接打开（**无需额外暴露 `8080` 端口**）。
+3. **InstaBox 端口预览域名 / 本机直连**：
+   - 若 InstaBox 提供了 `3001` 端口预览地址（如 `https://3001-xxx.instabox.sh`），在未设置自定义 `RELAY_DOMAIN` 时可直接访问预览地址的 `/login` 登录；
+   - 本机或 Docker 部署如需通过局域网/公网 IP 访问，在 `.env` 中设置 `GATEWAY_BIND_HOST=0.0.0.0`（原生运行设 `GATEWAY_HOST=0.0.0.0`）即可通过 `http://<服务器IP>:3001/admin` 登录。
 
 > **混合模式提示**：如果你希望把 `aistudio-api` 直接跑在本地电脑（住宅 IP 抗风控），只在 Docker 里运行网关，可在 `.env` 中配置 `GATEWAY_UPSTREAM=http://host.docker.internal:8080`（或 Tailscale IP），然后只启动网关：
 > ```bash

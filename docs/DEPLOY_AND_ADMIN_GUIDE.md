@@ -156,10 +156,13 @@ InstaBox 支持两种部署方式：
 
 ### 6. 管理面板访问方式与 Cloudflare Tunnel（可选公网入口）
 
-#### 方式一：不用 Cloudflare 域名进入统一管理面板（推荐）
-- **本机访问**：直接打开 `http://127.0.0.1:3001/admin`（左侧「本地反代 (`aistudio-api`)」已直接打通上游面板，无需再切去 `8080`）。
-- **Tailscale / 局域网 / VPS IP 访问**：在 `.env` 将 `GATEWAY_HOST=0.0.0.0`（Docker 部署设 `GATEWAY_BIND_HOST=0.0.0.0`），重启后通过 `http://<Tailscale IP 或 服务器 IP>:3001/admin` 登录（控制台「入口与朋友地址」页会自动列出本机检测到的全部直连地址）。
-- **临时隧道公网进后台**：若无自有域名且未装 Tailscale，可在 `.env` 设置 `GATEWAY_QUICK_ALLOW_ADMIN=1`，允许通过当前有效的 `*.trycloudflare.com/login` 进入统一管理台（仍强制管理员密码与失败锁定保护）。
+#### 方式一：放进 InstaBox / 不用 Cloudflare 域名进入统一管理面板（推荐）
+- **私密临时公网入口（InstaBox 自动就绪）**：无 `cloudflared/config.yml` 时，`bash scripts/linux/start.sh` 会默认监听 `0.0.0.0:3001` 并自动拉起 Cloudflare Quick Tunnel，结束时在终端打印：
+  - **私密公网管理入口**：`https://xxx.trycloudflare.com/portal-<令牌>`（由 `GATEWAY_ADMIN_PORTAL_TOKEN` 或自动生成的 `gateway/cache/.admin_portal_token` 控制；仅知晓该私密路径的管理员可登录并获取管理 Cookie，朋友直接访问 `/login`、`/admin` 或 `/upstream` 仍返回 `404`；如需关闭自动拉起临时隧道可设 `AUTO_QUICK_TUNNEL=0`）。
+  - **密码提示**：首次运行会在 `gateway/cache/.admin_password` 生成随机密码，终端会打印文件路径。
+- **Tailscale / 局域网 / VPS IP 直连**：启用 Tailscale 或使用服务器 IP 时，直接通过 `http://<Tailscale IP 或 服务器 IP>:3001/admin` 登录（控制台「入口与朋友地址」页会自动列出本机检测到的全部直连地址及当前私密公网入口；Docker 部署如需开放外网 IP，在 `.env` 设 `GATEWAY_BIND_HOST=0.0.0.0`）。
+- **InstaBox 端口预览域名 / 本机**：本机或 SSH 端口转发直接访问 `http://127.0.0.1:3001/login`；若沙盒平台为 `3001` 端口分配了非 `.example.com` 预览域名且尚未配置自定义 `RELAY_DOMAIN`，网关也会直接放行 `/login` 登录页。
+- **兼容模式**：若仍希望所有人都能直接通过 `https://xxx.trycloudflare.com/login` 进入登录页（仍需密码与失败锁定），可在 `.env` 设置 `GATEWAY_QUICK_ALLOW_ADMIN=1`。
 
 #### 方式二：配置 Cloudflare Tunnel（自有固定域名）
 1. 将固定隧道流量指向 `http://127.0.0.1:3001`。

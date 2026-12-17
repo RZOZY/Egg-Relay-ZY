@@ -1396,6 +1396,122 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             gateway._client = orig_client
             gateway._ADMIN_SESSIONS.pop("ut-up", None)
 
+    def test_quick_tunnel_private_portal_access_and_upstream_cookie(self):
+        orig_quick = gateway.QUICK_ALLOW_ADMIN
+        orig_url_file = gateway.QUICK_URL_FILE
+        orig_client = gateway._client
+        orig_suffix = gateway.DOMAIN_SUFFIX
+        orig_portal_env = os.environ.get("GATEWAY_ADMIN_PORTAL_TOKEN")
+        gateway.QUICK_ALLOW_ADMIN = False
+        gateway.DOMAIN_SUFFIX = ".example.com"
+        gateway.QUICK_URL_FILE = _tmp_path("quick-portal-url.txt")
+        gateway.QUICK_URL_FILE.write_text("https://new-abc.trycloudflare.com\n", encoding="utf-8")
+        os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = "cafe0123deadbeef"
+
+        class _HtmlClient:
+            async def request(self, method, url, headers=None, content=None, timeout=None):
+                class _Resp:
+                    status_code = 200
+                    headers = {"content-type": "text/html; charset=utf-8"}
+                    content = b"<!doctype html><html><head></head><body>ok</body></html>"
+                return _Resp()
+
+            async def get(self, url, headers=None, timeout=None):
+                return await self.request("GET", url, headers=headers, timeout=timeout)
+
+        gateway._client = _HtmlClient()
+        try:
+            portal_token = gateway._admin_portal_token()
+            self.assertEqual(portal_token, "cafe0123deadbeef")
+
+            quick_client = TestClient(gateway.app, base_url="https://new-abc.trycloudflare.com")
+            # 1. 未认证朋友访问普通登录/后台/反代管理或错误私密口令一律 404
+            self.assertEqual(quick_client.get("/login").status_code, 404)
+            self.assertEqual(quick_client.get("/admin", follow_redirects=False).status_code, 404)
+            self.assertEqual(quick_client.get("/upstream/", follow_redirects=False).status_code, 404)
+            self.assertEqual(quick_client.get("/portal-wrongtoken0000").status_code, 404)
+            self.assertEqual(
+                quick_client.post(
+                    "/__gateway/login",
+                    json={"password": gateway._admin_password(), "portal": "wrongtoken0000"},
+                ).status_code,
+                404,
+            )
+
+            # 2. 私密路径返回带 portal 校验字段的登录页
+            r_portal = quick_client.get(f"/portal-{portal_token}")
+            self.assertEqual(r_portal.status_code, 200)
+            self.assertIn("/__gateway/login", r_portal.text)
+            self.assertEqual(quick_client.get(f"/portal-{portal_token}/login").status_code, 200)
+
+            # 3. 通过私密入口提交密码登录后签发 gw_admin cookie，即可无缝访问 /admin 与 /upstream/
+            r_login = quick_client.post(
+                "/__gateway/login",
+                json={"password": gateway._admin_password(), "portal": portal_token},
+            )
+            self.assertEqual(r_login.status_code, 200)
+            self.assertTrue(r_login.json()["success"])
+            cookie_val = quick_client.cookies.get("gw_admin")
+            self.assertTrue(cookie_val)
+
+            self.assertEqual(quick_client.get("/admin").status_code, 200)
+            self.assertEqual(
+                quick_client.get("/upstream/", headers={"Accept": "text/html"}).status_code,
+                200,
+            )
+            info = quick_client.get("/__gateway/access-info").json()
+            self.assertEqual(info["portal_path"], f"/portal-{portal_token}")
+            self.assertEqual(
+                info["quick_portal_url"],
+                f"https://new-abc.trycloudflare.com/portal-{portal_token}",
+            )
+
+            # 4. 即使携带有效管理员 cookie，旧的/未登记 trycloudflare 域名仍返回 404
+            old_client = TestClient(gateway.app, base_url="https://old-expired.trycloudflare.com")
+            old_client.cookies.set("gw_admin", cookie_val, domain="old-expired.trycloudflare.com")
+            self.assertEqual(old_client.get("/admin").status_code, 404)
+            self.assertEqual(old_client.get(f"/portal-{portal_token}").status_code, 404)
+        finally:
+            gateway.QUICK_ALLOW_ADMIN = orig_quick
+            gateway.QUICK_URL_FILE = orig_url_file
+            gateway._client = orig_client
+            gateway.DOMAIN_SUFFIX = orig_suffix
+            if orig_portal_env is None:
+                os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
+            else:
+                os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = orig_portal_env
+
+    def test_instabox_preview_domain_allowed_when_no_custom_domain_but_cf_ip_still_blocked(self):
+        orig_suffix = gateway.DOMAIN_SUFFIX
+        try:
+            gateway.DOMAIN_SUFFIX = ".example.com"
+            preview = TestClient(gateway.app, base_url="https://3001-box.instabox.sh")
+            self.assertEqual(preview.get("/login", headers={"cf-connecting-ip": "1.2.3.4"}).status_code, 200)
+            self.assertEqual(
+                preview.get("/admin", headers={"cf-connecting-ip": "1.2.3.4"}, follow_redirects=False).status_code,
+                302,
+            )
+
+            # 字面 IP 携带 cf-connecting-ip 头部依然拦截，防代理欺骗
+            self.assertEqual(
+                TestClient(gateway.app, base_url="http://127.0.0.1:3001")
+                .get("/login", headers={"cf-connecting-ip": "1.2.3.4"})
+                .status_code,
+                404,
+            )
+            self.assertEqual(
+                TestClient(gateway.app, base_url="http://192.168.1.50:3001")
+                .get("/login", headers={"cf-connecting-ip": "1.2.3.4"})
+                .status_code,
+                404,
+            )
+
+            # 若用户配置了自有域名（非 .example.com），未知外部域名回归 404
+            gateway.DOMAIN_SUFFIX = ".custom.dev"
+            self.assertEqual(preview.get("/login", headers={"cf-connecting-ip": "1.2.3.4"}).status_code, 404)
+        finally:
+            gateway.DOMAIN_SUFFIX = orig_suffix
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
