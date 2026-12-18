@@ -173,8 +173,11 @@ def test_unified_pale_teal_theme_and_three_mode_switcher() -> None:
     from gateway.zy.ui_theme import LOGIN_ZY_HTML
 
     for name, html_doc in (("portal", PORTAL_HTML), ("admin", ADMIN_ZY_HTML), ("login", LOGIN_ZY_HTML)):
-        assert "__THEME_" not in html_doc, f"Unreplaced placeholder in {name}"
+        for tok in ("__THEME_", "__FAVICON_", "__BRAND_", "__SLEEPY_", "__GUARD_"):
+            assert tok not in html_doc, f"Unreplaced placeholder {tok} in {name}"
         assert "雲妈小锅饭" in html_doc, f"Missing brand name in {name}"
+        assert "data:image/svg+xml," in html_doc, f"Missing black cat SVG favicon in {name}"
+        assert "cat-ear-fill" in html_doc, f"Missing black cat vector mascot in {name}"
         assert "--primary: #149688;" in html_doc
         assert "--primary: #63d8c8;" in html_doc
         modes = set(re.findall(r'data-theme-set="([^"]+)"', html_doc))

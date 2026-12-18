@@ -1,14 +1,19 @@
-"""Shared GGGateway-inspired minimalist pale-teal (淡蓝绿) design tokens & 3-mode theme widget.
+"""Shared GGGateway-inspired minimalist pale-teal (淡蓝绿) design tokens, 雲妈 Black Cat vector artwork, & 3-mode theme widget.
 
 Follows Ponytail full-mode discipline:
-- Zero external CSS/JS frameworks or build steps.
+- Zero external CSS/JS frameworks, external images, or build steps.
+- Hand-crafted scalable inline SVG Black Cat identity distilled from user's reference art:
+  1) `BRAND_CAT_HTML` & `FAVICON_LINK_HTML`: Wide-eyed velvet black cat with pale-mint round O-eyes,
+     warm amber nose, delicate whiskers, and dark-mode rim outline so it pops on both light & dark surfaces.
+  2) `GUARD_CAT_SVG`: Half-lidded sketchy-rim black cat guarding the `/login` entrance.
+  3) `SLEEPY_CAT_SVG`: Napping loaf black cat with curved closed eyes & tiny butterfly for warm empty states.
 - Native CSS `color-scheme` + `@media (prefers-color-scheme: dark)` + `[data-theme-mode]`
   supporting strictly 3 modes: `light` (浅色), `dark` (深色), `system` (跟随系统).
-- Includes GGGateway signature primitives: GatewayCard, Split OverviewMetrics, Pill Switch,
-  PoolHealth bar, Centered EmptyState, 6px Tonal Badges, and DotStatusText.
 """
 
 from __future__ import annotations
+
+from urllib.parse import quote
 
 THEME_BOOT_SCRIPT = """<script>
 (function(){
@@ -20,6 +25,70 @@ THEME_BOOT_SCRIPT = """<script>
   }
 })();
 </script>"""
+
+# Browser tab SVG Favicon: pale-teal rounded tile + wide-eyed black cat with amber nose
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    '<rect width="64" height="64" rx="16" fill="#bfece4"/>'
+    '<path d="M13 54 C13 36 16 27 17 12 L27 23 C30 22 34 22 37 23 L47 12 C48 27 51 36 51 54 Z" '
+    'fill="#121719" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>'
+    '<circle cx="24.5" cy="36" r="6.3" fill="#f3fdfa"/>'
+    '<circle cx="39.5" cy="36" r="6.3" fill="#f3fdfa"/>'
+    '<circle cx="25.2" cy="36.2" r="3.6" fill="#101618"/>'
+    '<circle cx="38.8" cy="36.2" r="3.6" fill="#101618"/>'
+    '<polygon points="30.2,41.5 33.8,41.5 32,44.2" fill="#f4a938"/>'
+    '</svg>'
+)
+FAVICON_LINK_HTML = f'<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,{quote(_FAVICON_SVG)}" />'
+
+# Primary Brand Mascot Mark (Images 2 & 3: chunky black cat, huge pale-mint O-eyes, warm amber nose, ω mouth & whiskers)
+BRAND_CAT_HTML = """<span class="brand-cat" aria-hidden="true">
+  <svg viewBox="0 0 64 64" class="cat-mark-svg">
+    <path class="cat-ear-fill" d="M14 55 C13.5 38 15.5 27 16.5 11.5 L26.8 22.5 C30.2 21.6 33.8 21.6 37.2 22.5 L47.5 11.5 C48.5 27 50.5 38 50 55 Z"/>
+    <path class="cat-inner-ear" d="M18.8 16.5 L24.5 22.6 L18.3 25 Z M45.2 16.5 L39.5 22.6 L45.7 25 Z"/>
+    <g class="cat-eyes">
+      <circle cx="24.2" cy="35.5" r="6.4" fill="#f2fbf9"/>
+      <circle cx="39.8" cy="35.5" r="6.4" fill="#f2fbf9"/>
+      <circle cx="25" cy="35.7" r="3.7" fill="#0f1517"/>
+      <circle cx="39" cy="35.7" r="3.7" fill="#0f1517"/>
+      <circle cx="26.4" cy="34.1" r="1.15" fill="#ffffff"/>
+      <circle cx="40.4" cy="34.1" r="1.15" fill="#ffffff"/>
+    </g>
+    <polygon points="30.3,40.8 33.7,40.8 32,43.5" fill="#f4a938"/>
+    <path d="M29.3 45.2 Q30.7 46.8 32 45.3 Q33.3 46.8 34.7 45.2" fill="none" stroke="#e2f4f0" stroke-width="1.35" stroke-linecap="round"/>
+    <path class="cat-whiskers" d="M7 36.5 L15.5 38 M6.5 41 L15.5 40.8 M57 36.5 L48.5 38 M57.5 41 L48.5 40.8"/>
+  </svg>
+</span>"""
+
+# Guard Black Cat for /login (Image 1: pointy ears, crisp white sketchy rim, cool half-lidded unimpressed eyes)
+GUARD_CAT_SVG = """<svg viewBox="0 0 88 80" class="guard-cat-svg" aria-hidden="true">
+  <path class="cat-ear-fill" d="M18 74 C17 50 19 34 21 9 L35 26 C41 24.8 47 24.8 53 26 L67 9 C69 34 71 50 70 74 Z"/>
+  <g class="cat-eyes">
+    <path d="M25 41 H40.5 C40.5 47.5 37.5 51 32.8 51 C28 51 25 47.5 25 41 Z" fill="#f4fbfa"/>
+    <path d="M47.5 41 H63 C63 47.5 60 51 55.2 51 C50.5 51 47.5 47.5 47.5 41 Z" fill="#f4fbfa"/>
+    <rect x="32.2" y="41" width="3.3" height="6.4" rx="1.6" fill="#0f1517"/>
+    <rect x="53.5" y="41" width="3.3" height="6.4" rx="1.6" fill="#0f1517"/>
+  </g>
+  <ellipse cx="44" cy="53.2" rx="2.1" ry="1.15" fill="#f4fbfa"/>
+  <path class="cat-whiskers" d="M8 47 L19 49 M7 53 L19 52.5 M80 47 L69 49 M81 53 L69 52.5"/>
+</svg>"""
+
+# Sleepy Loaf Black Cat + Butterfly for Empty States (Image 4: napping loaf cat, closed curved eyes, white whiskers & butterfly)
+SLEEPY_CAT_SVG = """<svg viewBox="0 0 132 76" class="sleepy-cat-svg" aria-hidden="true">
+  <!-- Tiny pale-amber/mint butterfly resting near the back -->
+  <g transform="translate(92, 16) rotate(14)">
+    <path d="M0 8 C-7 0 -9 11 -1 11 Z" fill="#fde68a" stroke="var(--text)" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M1 8 C8 0 10 11 2 11 Z" fill="#a7f3d0" stroke="var(--text)" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M0.5 5 L0.5 13" stroke="var(--text)" stroke-width="1.5" stroke-linecap="round"/>
+  </g>
+  <!-- Napping cat loaf silhouette -->
+  <path class="cat-ear-fill" d="M22 58 C16 57 14 51 17 45 C19 41 21 38 22 30 C23 21 27 17 30 22 L35 28 C39 27 42 27 45 28 L51 22 C54 18 58 22 58 31 L58 35 C72 30 95 32 109 43 C117 49 118 56 109 58 C88 61 42 61 22 58 Z"/>
+  <!-- Closed peaceful eyes -->
+  <path d="M26 44 Q30.5 47.5 35 44 M41 44.5 Q45.5 48 50 44.5" fill="none" stroke="#f4fbfa" stroke-width="1.8" stroke-linecap="round"/>
+  <circle cx="38" cy="46.2" r="0.9" fill="#f4a938"/>
+  <!-- Drooping white whiskers -->
+  <path d="M9 43 Q16 42 21 45 M10 49 Q16 47 21 48.5 M53 45 Q59 42.5 65 44.5 M53 48.5 Q59 47.5 64 50" fill="none" stroke="var(--primary-ink)" stroke-width="1.4" stroke-linecap="round"/>
+</svg>"""
 
 THEME_SHARED_CSS = """
   :root,
@@ -40,6 +109,10 @@ THEME_SHARED_CSS = """
     --primary-soft: rgba(20, 150, 136, 0.11);
     --primary-border: rgba(20, 150, 136, 0.28);
     --on-primary: #ffffff;
+    --cat-body: #141a1c;
+    --cat-rim: rgba(255, 255, 255, 0.85);
+    --cat-ear-in: #245c56;
+    --cat-whisker: #149688;
     --track: rgba(17, 32, 34, 0.07);
     --ok: #178a57;
     --ok-soft: rgba(23, 138, 87, 0.11);
@@ -71,9 +144,13 @@ THEME_SHARED_CSS = """
       --primary: #63d8c8;
       --primary-hover: #7be3d5;
       --primary-ink: #6ee2d2;
-      --primary-soft: rgba(99, 216, 200, 0.13);
-      --primary-border: rgba(99, 216, 200, 0.28);
+      --primary-soft: rgba(99, 216, 200, 0.14);
+      --primary-border: rgba(99, 216, 200, 0.30);
       --on-primary: #062723;
+      --cat-body: #0c1012;
+      --cat-rim: rgba(196, 245, 236, 0.78);
+      --cat-ear-in: #2d6f67;
+      --cat-whisker: #8ceadf;
       --track: rgba(255, 255, 255, 0.09);
       --ok: #47c27e;
       --ok-soft: rgba(71, 194, 126, 0.14);
@@ -105,9 +182,13 @@ THEME_SHARED_CSS = """
     --primary: #63d8c8;
     --primary-hover: #7be3d5;
     --primary-ink: #6ee2d2;
-    --primary-soft: rgba(99, 216, 200, 0.13);
-    --primary-border: rgba(99, 216, 200, 0.28);
+    --primary-soft: rgba(99, 216, 200, 0.14);
+    --primary-border: rgba(99, 216, 200, 0.30);
     --on-primary: #062723;
+    --cat-body: #0c1012;
+    --cat-rim: rgba(196, 245, 236, 0.78);
+    --cat-ear-in: #2d6f67;
+    --cat-whisker: #8ceadf;
     --track: rgba(255, 255, 255, 0.09);
     --ok: #47c27e;
     --ok-soft: rgba(71, 194, 126, 0.14);
@@ -161,13 +242,42 @@ THEME_SHARED_CSS = """
   }
   .theme-seg svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
 
-  /* GGGateway Brand Monogram */
-  .brand-mark {
-    width: 34px; height: 34px; border-radius: 11px;
-    background: var(--primary-soft); border: 1px solid var(--primary-border); color: var(--primary-ink);
+  /* 雲妈 Black Cat Mascot Brand Mark */
+  .brand-cat {
+    width: 38px; height: 38px; border-radius: 12px;
+    background: linear-gradient(145deg, var(--primary-soft), var(--surface-high));
+    border: 1px solid var(--primary-border);
     display: inline-flex; align-items: center; justify-content: center;
-    font-weight: 700; font-size: 15px; flex-shrink: 0;
+    flex-shrink: 0; overflow: hidden; position: relative;
+    transition: transform .18s cubic-bezier(.34,1.56,.64,1);
   }
+  .brand-cat:hover { transform: translateY(-1px) scale(1.04); }
+  .cat-mark-svg { width: 34px; height: 34px; display: block; }
+  .cat-ear-fill {
+    fill: var(--cat-body);
+    stroke: var(--cat-rim);
+    stroke-width: 1.45;
+    stroke-linejoin: round;
+  }
+  .cat-inner-ear { fill: var(--cat-ear-in); }
+  .cat-whiskers {
+    fill: none; stroke: var(--cat-whisker);
+    stroke-width: 1.35; stroke-linecap: round; opacity: 0.9;
+  }
+  .cat-eyes {
+    transform-origin: 32px 35.5px;
+    animation: catBlink 7.5s infinite;
+  }
+  @keyframes catBlink {
+    0%, 94%, 98%, 100% { transform: scaleY(1); }
+    96% { transform: scaleY(0.12); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .cat-eyes { animation: none; }
+  }
+  .guard-cat-svg { width: 66px; height: 60px; display: block; }
+  .guard-cat-svg .cat-eyes { transform-origin: 44px 45px; }
+  .sleepy-cat-svg { width: 112px; height: 64px; display: block; }
 
   /* GGGateway SectionTitle, GatewayCard & Divider */
   .sec-head {
@@ -191,15 +301,9 @@ THEME_SHARED_CSS = """
   .g-div { height: 1px; background: var(--border); margin: 12px 0; border: 0; }
 
   /* GGGateway Split OverviewMetrics Row (Dashboard.kt) */
-  .metric-split {
-    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-  }
-  .metric-col {
-    flex: 1; min-width: 110px; padding: 2px 4px;
-  }
-  .metric-col.clickable {
-    cursor: pointer; border-radius: 9px; transition: background .14s ease;
-  }
+  .metric-split { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .metric-col { flex: 1; min-width: 110px; padding: 2px 4px; }
+  .metric-col.clickable { cursor: pointer; border-radius: 9px; transition: background .14s ease; }
   .metric-col.clickable:hover { background: var(--surface-low); }
   .metric-lbl { font-size: 0.76rem; color: var(--muted); font-weight: 500; margin-bottom: 3px; }
   .metric-val { font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
@@ -212,17 +316,16 @@ THEME_SHARED_CSS = """
   }
   .pool-seg { height: 100%; border-radius: 999px; transition: width .25s ease; }
 
-  /* GGGateway Centered EmptyState (Accounts.kt) */
+  /* GGGateway Centered EmptyState with Sleepy Black Cat */
   .empty-state {
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    text-align: center; padding: 26px 16px; gap: 8px;
+    text-align: center; padding: 24px 16px; gap: 8px;
   }
-  .empty-icon {
-    width: 48px; height: 48px; border-radius: 14px;
-    background: var(--primary-soft); color: var(--primary-ink);
+  .empty-cat-pad {
+    padding: 8px 16px 4px; border-radius: 18px;
+    background: var(--primary-soft); border: 1px solid var(--primary-border);
     display: inline-flex; align-items: center; justify-content: center; margin-bottom: 2px;
   }
-  .empty-icon svg { width: 22px; height: 22px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   .empty-title { font-size: 0.98rem; font-weight: 600; color: var(--text); }
   .empty-sub { font-size: 0.83rem; color: var(--muted); max-width: 380px; line-height: 1.55; }
 
@@ -238,12 +341,8 @@ THEME_SHARED_CSS = """
     width: 16px; height: 16px; border-radius: 50%;
     background: var(--muted); transition: transform .16s ease, background .16s ease;
   }
-  .g-switch[aria-checked="true"] {
-    background: var(--primary); border-color: var(--primary);
-  }
-  .g-switch[aria-checked="true"]::after {
-    transform: translateX(16px); background: var(--on-primary);
-  }
+  .g-switch[aria-checked="true"] { background: var(--primary); border-color: var(--primary); }
+  .g-switch[aria-checked="true"]::after { transform: translateX(16px); background: var(--on-primary); }
 
   /* GGGateway 6px Tonal Badges & DotStatusText */
   .badge {
@@ -271,7 +370,7 @@ THEME_SHARED_CSS = """
   .dot-warn { color: var(--warn); }
   .dot-err { color: var(--err); }
 
-  /* Buttons (GGGateway Material3 Filled / FilledTonal / Outlined) */
+  /* Buttons */
   .btn {
     appearance: none; border: 1px solid transparent; border-radius: 10px;
     padding: 8px 14px; font-size: 0.85rem; font-weight: 600; line-height: 1.25;
@@ -418,6 +517,7 @@ LOGIN_ZY_HTML = (
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>登录控制台 · 雲妈小锅饭</title>
+__FAVICON_LINK_HTML__
 __THEME_BOOT_SCRIPT__
 <style>
 __THEME_SHARED_CSS__
@@ -426,16 +526,21 @@ __THEME_SHARED_CSS__
     align-items: center; justify-content: center; padding: 20px;
   }
   .login-card {
-    width: 100%; max-width: 396px; padding: 34px 30px 26px;
+    width: 100%; max-width: 396px; padding: 32px 30px 26px;
     background: var(--surface); border: 1px solid var(--border);
     border-radius: 18px; box-shadow: var(--shadow-card);
   }
   .login-top {
-    display: flex; flex-direction: column; align-items: center; gap: 10px; margin-bottom: 24px;
+    display: flex; flex-direction: column; align-items: center; gap: 8px; margin-bottom: 22px;
   }
-  .login-top .brand-mark { width: 42px; height: 42px; border-radius: 13px; font-size: 17px; }
-  h1 { font-size: 1.3rem; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
-  .sub { font-size: 0.84rem; color: var(--muted); text-align: center; margin: 0; }
+  .guard-pad {
+    width: 72px; height: 66px; border-radius: 18px;
+    background: linear-gradient(150deg, var(--primary-soft), var(--surface-high));
+    border: 1px solid var(--primary-border);
+    display: inline-flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  h1 { font-size: 1.28rem; font-weight: 700; margin: 2px 0 0; letter-spacing: -0.01em; }
+  .sub { font-size: 0.83rem; color: var(--muted); text-align: center; margin: 0; }
   .field { position: relative; margin-bottom: 14px; }
   .field input { height: 44px; padding: 0 44px 0 14px; font-size: 0.92rem; border-radius: 11px; }
   .toggle {
@@ -458,9 +563,9 @@ __THEME_SHARED_CSS__
 <body>
 <div class="login-card">
   <div class="login-top">
-    <div class="brand-mark">雲</div>
+    <div class="guard-pad">__GUARD_CAT_SVG__</div>
     <h1>雲妈小锅饭</h1>
-    <p class="sub">输入管理员密码进入管理控制台</p>
+    <p class="sub">黑猫看锅中 · 输入管理员密码进入后台</p>
   </div>
   <form id="f">
     <div class="field">
@@ -509,8 +614,10 @@ f.onsubmit=async function(e){
 </script>
 </body>
 </html>"""
+    .replace("__FAVICON_LINK_HTML__", FAVICON_LINK_HTML)
     .replace("__THEME_BOOT_SCRIPT__", THEME_BOOT_SCRIPT)
     .replace("__THEME_SHARED_CSS__", THEME_SHARED_CSS)
+    .replace("__GUARD_CAT_SVG__", GUARD_CAT_SVG)
     .replace("__THEME_SWITCHER_HTML__", THEME_SWITCHER_HTML)
     .replace("__THEME_WIDGET_JS__", THEME_WIDGET_JS)
 )

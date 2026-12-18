@@ -11,6 +11,9 @@ Design principles:
 from __future__ import annotations
 
 from .ui_theme import (
+    BRAND_CAT_HTML,
+    FAVICON_LINK_HTML,
+    SLEEPY_CAT_SVG,
     THEME_BOOT_SCRIPT,
     THEME_SHARED_CSS,
     THEME_SWITCHER_HTML,
@@ -24,6 +27,7 @@ ADMIN_ZY_HTML = (
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>雲妈小锅饭 · 管理控制台</title>
+__FAVICON_LINK_HTML__
 __THEME_BOOT_SCRIPT__
 <style>
 __THEME_SHARED_CSS__
@@ -209,7 +213,7 @@ __THEME_SHARED_CSS__
 <body>
 <div class="mobile-top">
   <div class="logo-left">
-    <span class="brand-mark">雲</span>
+    __BRAND_CAT_HTML__
     <span class="logo-text">雲妈小锅饭</span>
   </div>
   __THEME_SWITCHER_HTML__
@@ -218,7 +222,7 @@ __THEME_SHARED_CSS__
 <nav class="sidebar" aria-label="主导航">
   <div class="logo-bar">
     <div class="logo-left">
-      <span class="brand-mark">雲</span>
+      __BRAND_CAT_HTML__
       <div>
         <div class="logo-text">雲妈小锅饭</div>
         <div class="muted" style="font-size:0.72rem;">管理控制台</div>
@@ -834,11 +838,9 @@ async function loadAccountsTab() {
       box.innerHTML = `
         <div class="card">
           <div class="empty-state">
-            <div class="empty-icon">
-              <svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-            </div>
-            <div class="empty-title">暂无 Google 账号</div>
-            <div class="empty-sub">添加 Pro 或 Ultra 个人账号后即可自动按比例均衡调度，支持本地官登一键抓号或粘贴 Cookie。</div>
+            <div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>
+            <div class="empty-title">黑猫打盹中 · 暂无 Google 账号</div>
+            <div class="empty-sub">添加 Pro 或 Ultra 个人账号后即可开火做饭、自动按比例均衡调度，支持本地官登一键抓号或粘贴 Cookie。</div>
             <div class="row-flex" style="margin-top:6px;">
               <a class="btn btn-primary" href="/__zy/admin/accounts/local-login-bat" onclick="toast('已下载，双击运行登录即可')">下载本地官登器 (.bat)</a>
               <button class="btn btn-ghost" onclick="openModal('modalImportAcc')">粘贴 Cookie</button>
@@ -1548,6 +1550,9 @@ initCsrf().then(loadAccountsTab);
 </body>
 </html>
 """
+    .replace("__FAVICON_LINK_HTML__", FAVICON_LINK_HTML)
+    .replace("__BRAND_CAT_HTML__", BRAND_CAT_HTML)
+    .replace("__SLEEPY_CAT_SVG__", SLEEPY_CAT_SVG)
     .replace("__THEME_BOOT_SCRIPT__", THEME_BOOT_SCRIPT)
     .replace("__THEME_SHARED_CSS__", THEME_SHARED_CSS)
     .replace("__THEME_SWITCHER_HTML__", THEME_SWITCHER_HTML)

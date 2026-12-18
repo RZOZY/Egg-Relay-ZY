@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from .ui_theme import (
+    BRAND_CAT_HTML,
+    FAVICON_LINK_HTML,
+    SLEEPY_CAT_SVG,
     THEME_BOOT_SCRIPT,
     THEME_SHARED_CSS,
     THEME_SWITCHER_HTML,
@@ -16,11 +19,14 @@ PORTAL_HTML = (
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>雲妈小锅饭</title>
+__FAVICON_LINK_HTML__
 __THEME_BOOT_SCRIPT__
 <style>
 __THEME_SHARED_CSS__
 
   .wrap { max-width: 900px; margin: 0 auto; padding: 22px 16px 64px; }
+  header.topbar .brand-cat { width: 42px; height: 42px; border-radius: 13px; }
+  header.topbar .cat-mark-svg { width: 38px; height: 38px; }
   header.topbar {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
     gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
@@ -144,7 +150,7 @@ __THEME_SHARED_CSS__
 <div class="wrap">
   <header class="topbar">
     <div class="brand">
-      <div class="brand-mark">雲</div>
+      __BRAND_CAT_HTML__
       <div>
         <div class="brand-title">
           <h1 id="siteTitle">雲妈小锅饭</h1>
@@ -486,7 +492,7 @@ async function loadPortal() {
       </div>`;
     }).join('');
   } else {
-    grid.innerHTML = '<div class="stat-tile"><span class="muted">暂无可用池数据</span></div>';
+    grid.innerHTML = `<div class="card" style="grid-column: 1 / -1;"><div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">雲妈打盹备锅中</div><div class="empty-sub">暂无可用模型池数据，稍后刷新再来看看。</div></div></div>`;
   }
 
   const hdr = document.getElementById('headerActions');
@@ -518,6 +524,9 @@ loadPortal();
 </body>
 </html>
 """
+    .replace("__FAVICON_LINK_HTML__", FAVICON_LINK_HTML)
+    .replace("__BRAND_CAT_HTML__", BRAND_CAT_HTML)
+    .replace("__SLEEPY_CAT_SVG__", SLEEPY_CAT_SVG)
     .replace("__THEME_BOOT_SCRIPT__", THEME_BOOT_SCRIPT)
     .replace("__THEME_SHARED_CSS__", THEME_SHARED_CSS)
     .replace("__THEME_SWITCHER_HTML__", THEME_SWITCHER_HTML)
