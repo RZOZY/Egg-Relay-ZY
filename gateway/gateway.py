@@ -3556,6 +3556,35 @@ async def upstream_subpath_proxy(request: Request, subpath: str) -> Response:
 # ------------------------------------------------------------------ Egg-Relay-ZY 公益门户与超级管理路由
 
 
+@app.get("/__zy/admin/ssh-sso")
+async def zy_admin_ssh_sso(request: Request, t: str = "") -> Response:
+    """Single-use short-lived SSH-minted ticket -> issues gw_admin cookie & redirects to /admin."""
+    if not _is_admin_entry(request, check_cookie=False):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    ticket = (t or "").strip()
+    if len(ticket) < 24:
+        return RedirectResponse(url="/login", status_code=302)
+    t_path = zy_db.default_db_path().parent / ".ssh_sso_ticket.json"
+    try:
+        if not t_path.is_file():
+            return RedirectResponse(url="/login", status_code=302)
+        saved = json.loads(t_path.read_text(encoding="utf-8"))
+        t_path.unlink(missing_ok=True)
+        if (
+            not isinstance(saved, dict)
+            or float(saved.get("exp") or 0) < time.time()
+            or not hmac.compare_digest(ticket, str(saved.get("ticket") or ""))
+        ):
+            return RedirectResponse(url="/login", status_code=302)
+    except Exception:
+        with contextlib.suppress(Exception):
+            t_path.unlink(missing_ok=True)
+        return RedirectResponse(url="/login", status_code=302)
+    resp = RedirectResponse(url="/admin", status_code=302)
+    _issue_admin_cookie(resp, secure=_is_https_request(request))
+    return resp
+
+
 from gateway.zy.routes import build_zy_router as _build_zy_router
 
 app.include_router(

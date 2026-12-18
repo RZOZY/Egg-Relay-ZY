@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+*.local.bat
+*.local.ps1
+一键*.bat
 .admin_secret
 .admin_password
 .admin_portal_token

@@ -180,3 +180,28 @@ def test_unified_pale_teal_theme_and_three_mode_switcher() -> None:
         assert modes == {"light", "dark", "system"}, f"{name} theme modes mismatch: {modes}"
         assert "浅色" in html_doc and "深色" in html_doc and "跟随系统" in html_doc
 
+
+def test_ssh_sso_single_use_ticket_login(tmp_path: Path, monkeypatch) -> None:
+    import secrets as _sec
+    import time as _time
+
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
+    zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
+    t_path = zy_db.default_db_path().parent / ".ssh_sso_ticket.json"
+    ticket = _sec.token_urlsafe(32)
+    t_path.write_text(json.dumps({"ticket": ticket, "exp": _time.time() + 45}), encoding="utf-8")
+
+    with TestClient(gw.app) as client:
+        # 1st use succeeds, sets gw_admin cookie, and redirects straight to /admin
+        r1 = client.get(f"/__zy/admin/ssh-sso?t={ticket}", follow_redirects=False)
+        assert r1.status_code == 302
+        assert r1.headers["location"] == "/admin"
+        assert "gw_admin=" in r1.headers.get("set-cookie", "")
+        assert not t_path.exists()
+
+        # Replay of the exact same ticket is rejected (burned on 1st read)
+        r2 = client.get(f"/__zy/admin/ssh-sso?t={ticket}", follow_redirects=False)
+        assert r2.status_code == 302
+        assert r2.headers["location"] == "/login"
+
+
