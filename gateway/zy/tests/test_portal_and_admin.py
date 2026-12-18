@@ -174,11 +174,17 @@ def test_unified_pale_teal_theme_and_three_mode_switcher() -> None:
 
     for name, html_doc in (("portal", PORTAL_HTML), ("admin", ADMIN_ZY_HTML), ("login", LOGIN_ZY_HTML)):
         assert "__THEME_" not in html_doc, f"Unreplaced placeholder in {name}"
+        assert "雲妈小锅饭" in html_doc, f"Missing brand name in {name}"
         assert "--primary: #149688;" in html_doc
         assert "--primary: #63d8c8;" in html_doc
         modes = set(re.findall(r'data-theme-set="([^"]+)"', html_doc))
         assert modes == {"light", "dark", "system"}, f"{name} theme modes mismatch: {modes}"
         assert "浅色" in html_doc and "深色" in html_doc and "跟随系统" in html_doc
+
+    # Verify split-brain /upstream/ links are eliminated from Admin UI and native upstreams CRUD is wired
+    assert "/upstream/" not in ADMIN_ZY_HTML
+    assert "上游原版高级页" not in ADMIN_ZY_HTML
+    assert "/__zy/admin/upstreams" in ADMIN_ZY_HTML
 
 
 def test_ssh_sso_single_use_ticket_login(tmp_path: Path, monkeypatch) -> None:

@@ -4,12 +4,12 @@ Follows Ponytail full-mode discipline:
 - Zero external CSS/JS frameworks or build steps.
 - Native CSS `color-scheme` + `@media (prefers-color-scheme: dark)` + `[data-theme-mode]`
   supporting strictly 3 modes: `light` (浅色), `dark` (深色), `system` (跟随系统).
-- Shared across Usage Portal (`/`, `/portal`), Admin Console (`/admin`), and Login (`/login`).
+- Includes GGGateway signature primitives: GatewayCard, Split OverviewMetrics, Pill Switch,
+  PoolHealth bar, Centered EmptyState, 6px Tonal Badges, and DotStatusText.
 """
 
 from __future__ import annotations
 
-# Zero-FOUC inline <head> boot script (sets data-theme-mode before first paint)
 THEME_BOOT_SCRIPT = """<script>
 (function(){
   try {
@@ -21,16 +21,15 @@ THEME_BOOT_SCRIPT = """<script>
 })();
 </script>"""
 
-# GGGateway BridgeTheme-inspired pale cyan-mint (淡蓝绿) token sheet + shared primitives
 THEME_SHARED_CSS = """
   :root,
   html[data-theme-mode="light"] {
     color-scheme: light;
-    --bg: #f3f8f7;
+    --bg: #f2f7f6;
     --side: #f8fcfb;
     --surface: #ffffff;
-    --surface-low: #f4f9f8;
-    --surface-high: #e8f2f0;
+    --surface-low: #f3f8f7;
+    --surface-high: #e6f1ef;
     --border: rgba(16, 36, 35, 0.08);
     --border-strong: rgba(16, 36, 35, 0.15);
     --text: #112022;
@@ -139,76 +138,112 @@ THEME_SHARED_CSS = """
   .muted { color: var(--muted); font-size: 0.84rem; }
   .hidden { display: none !important; }
 
-  /* Subtle native scrollbar */
   ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
 
   /* 3-mode Theme Switcher (浅色 / 深色 / 跟随系统) */
   .theme-seg {
-    display: inline-flex;
-    align-items: center;
-    padding: 3px;
-    gap: 2px;
-    border-radius: 10px;
-    background: var(--surface-high);
-    border: 1px solid var(--border);
+    display: inline-flex; align-items: center; padding: 3px; gap: 2px;
+    border-radius: 10px; background: var(--surface-high); border: 1px solid var(--border);
   }
   .theme-seg button {
-    appearance: none;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 500;
-    line-height: 1;
-    padding: 5px 9px;
-    border-radius: 7px;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    white-space: nowrap;
+    appearance: none; border: 1px solid transparent; background: transparent; color: var(--muted);
+    font-size: 12px; font-weight: 500; line-height: 1; padding: 5px 9px; border-radius: 7px;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
     transition: background .14s ease, color .14s ease, border-color .14s ease;
   }
   .theme-seg button:hover { color: var(--text); }
   .theme-seg button[aria-pressed="true"] {
-    background: var(--surface);
-    color: var(--primary-ink);
-    border-color: var(--border);
-    font-weight: 600;
+    background: var(--surface); color: var(--primary-ink);
+    border-color: var(--border); font-weight: 600;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
   }
   .theme-seg svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
 
   /* GGGateway Brand Monogram */
   .brand-mark {
-    width: 32px; height: 32px; border-radius: 10px;
-    background: var(--primary-soft);
-    border: 1px solid var(--primary-border);
-    color: var(--primary-ink);
+    width: 34px; height: 34px; border-radius: 11px;
+    background: var(--primary-soft); border: 1px solid var(--primary-border); color: var(--primary-ink);
     display: inline-flex; align-items: center; justify-content: center;
-    font-weight: 700; font-size: 13px; letter-spacing: -0.02em; flex-shrink: 0;
+    font-weight: 700; font-size: 15px; flex-shrink: 0;
   }
 
   /* GGGateway SectionTitle, GatewayCard & Divider */
   .sec-head {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    margin: 20px 0 8px; padding: 0 2px;
+    margin: 20px 0 8px; padding: 0 3px;
   }
   .sec-title {
     font-size: 0.82rem; font-weight: 600; color: var(--muted);
     letter-spacing: 0.02em; display: inline-flex; align-items: center; gap: 6px;
   }
+  .sec-link {
+    appearance: none; border: 0; background: transparent; padding: 2px 4px;
+    font-size: 0.8rem; font-weight: 600; color: var(--primary-ink);
+    cursor: pointer; display: inline-flex; align-items: center; gap: 2px; text-decoration: none;
+  }
+  .sec-link:hover { opacity: 0.82; }
   .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 18px 20px;
-    margin-bottom: 14px;
-    box-shadow: var(--shadow-card);
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    padding: 16px 18px; margin-bottom: 14px; box-shadow: var(--shadow-card);
   }
   .g-div { height: 1px; background: var(--border); margin: 12px 0; border: 0; }
+
+  /* GGGateway Split OverviewMetrics Row (Dashboard.kt) */
+  .metric-split {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  .metric-col {
+    flex: 1; min-width: 110px; padding: 2px 4px;
+  }
+  .metric-col.clickable {
+    cursor: pointer; border-radius: 9px; transition: background .14s ease;
+  }
+  .metric-col.clickable:hover { background: var(--surface-low); }
+  .metric-lbl { font-size: 0.76rem; color: var(--muted); font-weight: 500; margin-bottom: 3px; }
+  .metric-val { font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .v-div { width: 1px; height: 34px; background: var(--border); flex-shrink: 0; }
+
+  /* GGGateway Multi-Segment PoolHealth Bar (Accounts.kt) */
+  .pool-bar {
+    height: 6px; width: 100%; border-radius: 999px; background: var(--track);
+    overflow: hidden; display: flex; gap: 2px;
+  }
+  .pool-seg { height: 100%; border-radius: 999px; transition: width .25s ease; }
+
+  /* GGGateway Centered EmptyState (Accounts.kt) */
+  .empty-state {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 26px 16px; gap: 8px;
+  }
+  .empty-icon {
+    width: 48px; height: 48px; border-radius: 14px;
+    background: var(--primary-soft); color: var(--primary-ink);
+    display: inline-flex; align-items: center; justify-content: center; margin-bottom: 2px;
+  }
+  .empty-icon svg { width: 22px; height: 22px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .empty-title { font-size: 0.98rem; font-weight: 600; color: var(--text); }
+  .empty-sub { font-size: 0.83rem; color: var(--muted); max-width: 380px; line-height: 1.55; }
+
+  /* GGGateway Material3 Pill Switch */
+  .g-switch {
+    appearance: none; width: 38px; height: 22px; border-radius: 999px;
+    background: var(--surface-high); border: 1px solid var(--border-strong);
+    position: relative; cursor: pointer; flex-shrink: 0; padding: 0;
+    transition: background .16s ease, border-color .16s ease;
+  }
+  .g-switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 16px; height: 16px; border-radius: 50%;
+    background: var(--muted); transition: transform .16s ease, background .16s ease;
+  }
+  .g-switch[aria-checked="true"] {
+    background: var(--primary); border-color: var(--primary);
+  }
+  .g-switch[aria-checked="true"]::after {
+    transform: translateX(16px); background: var(--on-primary);
+  }
 
   /* GGGateway 6px Tonal Badges & DotStatusText */
   .badge {
@@ -238,18 +273,10 @@ THEME_SHARED_CSS = """
 
   /* Buttons (GGGateway Material3 Filled / FilledTonal / Outlined) */
   .btn {
-    appearance: none;
-    border: 1px solid transparent;
-    border-radius: 10px;
-    padding: 8px 14px;
-    font-size: 0.85rem;
-    font-weight: 600;
-    line-height: 1.25;
-    cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    text-decoration: none;
-    background: var(--primary);
-    color: var(--on-primary);
+    appearance: none; border: 1px solid transparent; border-radius: 10px;
+    padding: 8px 14px; font-size: 0.85rem; font-weight: 600; line-height: 1.25;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    text-decoration: none; background: var(--primary); color: var(--on-primary);
     transition: background .14s ease, border-color .14s ease, color .14s ease, opacity .14s ease;
     white-space: nowrap;
   }
@@ -258,48 +285,24 @@ THEME_SHARED_CSS = """
   .btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
   .btn-primary, .btn-amber { background: var(--primary); color: var(--on-primary); }
   .btn-primary:hover, .btn-amber:hover { background: var(--primary-hover); }
-  .btn-tonal {
-    background: var(--primary-soft);
-    color: var(--primary-ink);
-    border-color: var(--primary-border);
-  }
+  .btn-tonal { background: var(--primary-soft); color: var(--primary-ink); border-color: var(--primary-border); }
   .btn-tonal:hover { background: var(--primary-border); }
-  .btn-ghost {
-    background: var(--surface-low);
-    color: var(--text);
-    border-color: var(--border-strong);
-  }
+  .btn-ghost { background: var(--surface-low); color: var(--text); border-color: var(--border-strong); }
   .btn-ghost:hover { background: var(--surface-high); }
-  .btn-red, .btn-danger {
-    background: var(--err-soft);
-    color: var(--err);
-    border-color: transparent;
-  }
+  .btn-red, .btn-danger { background: var(--err-soft); color: var(--err); border-color: transparent; }
   .btn-red:hover, .btn-danger:hover { border-color: var(--err); }
-  .btn-green {
-    background: var(--ok-soft);
-    color: var(--ok);
-    border-color: transparent;
-  }
+  .btn-green { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
   .btn-green:hover { border-color: var(--ok); }
   .btn-sm { padding: 5px 10px; font-size: 0.78rem; border-radius: 8px; }
 
   /* Clean Inputs */
   input, select, textarea {
-    background: var(--surface-low);
-    border: 1px solid var(--border-strong);
-    color: var(--text);
-    border-radius: 10px;
-    padding: 8px 11px;
-    font-size: 0.86rem;
-    width: 100%;
-    outline: none;
+    background: var(--surface-low); border: 1px solid var(--border-strong); color: var(--text);
+    border-radius: 10px; padding: 8px 11px; font-size: 0.86rem; width: 100%; outline: none;
     transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
   }
   input:focus, select:focus, textarea:focus {
-    border-color: var(--primary);
-    background: var(--surface);
-    box-shadow: 0 0 0 3px var(--primary-soft);
+    border-color: var(--primary); background: var(--surface); box-shadow: 0 0 0 3px var(--primary-soft);
   }
 
   /* Viewport-clamped ? Tooltip Portal */
@@ -322,11 +325,9 @@ THEME_SHARED_CSS = """
   /* Toast */
   .toast {
     position: fixed; right: 20px; bottom: 20px;
-    background: var(--surface); color: var(--text);
-    border: 1px solid var(--primary-border);
+    background: var(--surface); color: var(--text); border: 1px solid var(--primary-border);
     padding: 10px 16px; border-radius: 11px; font-size: 0.86rem; font-weight: 500;
-    box-shadow: var(--shadow-pop);
-    opacity: 0; transform: translateY(4px); pointer-events: none;
+    box-shadow: var(--shadow-pop); opacity: 0; transform: translateY(4px); pointer-events: none;
     transition: opacity .18s ease, transform .18s ease; z-index: 500;
   }
   .toast.show { opacity: 1; transform: translateY(0); }
@@ -416,7 +417,7 @@ LOGIN_ZY_HTML = (
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>登录控制台 · Egg-Relay-ZY</title>
+<title>登录控制台 · 雲妈小锅饭</title>
 __THEME_BOOT_SCRIPT__
 <style>
 __THEME_SHARED_CSS__
@@ -425,15 +426,15 @@ __THEME_SHARED_CSS__
     align-items: center; justify-content: center; padding: 20px;
   }
   .login-card {
-    width: 100%; max-width: 396px; padding: 34px 30px 28px;
+    width: 100%; max-width: 396px; padding: 34px 30px 26px;
     background: var(--surface); border: 1px solid var(--border);
     border-radius: 18px; box-shadow: var(--shadow-card);
   }
   .login-top {
     display: flex; flex-direction: column; align-items: center; gap: 10px; margin-bottom: 24px;
   }
-  .login-top .brand-mark { width: 40px; height: 40px; border-radius: 12px; font-size: 15px; }
-  h1 { font-size: 1.32rem; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
+  .login-top .brand-mark { width: 42px; height: 42px; border-radius: 13px; font-size: 17px; }
+  h1 { font-size: 1.3rem; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
   .sub { font-size: 0.84rem; color: var(--muted); text-align: center; margin: 0; }
   .field { position: relative; margin-bottom: 14px; }
   .field input { height: 44px; padding: 0 44px 0 14px; font-size: 0.92rem; border-radius: 11px; }
@@ -457,9 +458,9 @@ __THEME_SHARED_CSS__
 <body>
 <div class="login-card">
   <div class="login-top">
-    <div class="brand-mark">ER</div>
-    <h1>登录控制台</h1>
-    <p class="sub">输入管理员密码进入 Egg-Relay-ZY</p>
+    <div class="brand-mark">雲</div>
+    <h1>雲妈小锅饭</h1>
+    <p class="sub">输入管理员密码进入管理控制台</p>
   </div>
   <form id="f">
     <div class="field">
@@ -472,7 +473,7 @@ __THEME_SHARED_CSS__
     <div class="msg" id="msg"></div>
   </form>
   <div class="login-foot">
-    <a href="/portal" class="muted" style="text-decoration:none;font-size:0.78rem;">← 返回群友门户</a>
+    <a href="/portal" class="muted" style="text-decoration:none;font-size:0.78rem;">← 返回小锅饭门户</a>
     __THEME_SWITCHER_HTML__
   </div>
 </div>
@@ -513,4 +514,3 @@ f.onsubmit=async function(e){
     .replace("__THEME_SWITCHER_HTML__", THEME_SWITCHER_HTML)
     .replace("__THEME_WIDGET_JS__", THEME_WIDGET_JS)
 )
-

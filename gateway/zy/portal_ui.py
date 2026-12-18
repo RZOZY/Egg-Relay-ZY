@@ -1,4 +1,4 @@
-"""Community Charity Portal HTML UI (GGGateway minimalist pale-teal style, 3-mode theme, SillyTavern-only guide)."""
+"""雲妈小锅饭 Community Portal UI (GGGateway Dashboard-inspired pale-teal minimalist design, 3-mode theme, SillyTavern-only guide)."""
 
 from __future__ import annotations
 
@@ -15,25 +15,25 @@ PORTAL_HTML = (
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Egg-Relay-ZY 公益站</title>
+<title>雲妈小锅饭</title>
 __THEME_BOOT_SCRIPT__
 <style>
 __THEME_SHARED_CSS__
 
-  .wrap { max-width: 920px; margin: 0 auto; padding: 22px 16px 64px; }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 22px 16px 64px; }
   header.topbar {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
     gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
   }
   .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
-  .brand-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .brand h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }
+  .brand-title { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.01em; }
   .top-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
   /* GGGateway Notice Banner */
   .notice {
-    padding: 11px 14px; border-radius: 12px; margin-bottom: 12px; font-size: 0.86rem; line-height: 1.55;
-    border: 1px solid var(--border); background: var(--surface); display: flex; align-items: flex-start; gap: 10px;
+    padding: 11px 14px; border-radius: 13px; margin-bottom: 12px; font-size: 0.85rem; line-height: 1.55;
+    border: 1px solid var(--border); background: var(--surface); display: flex; align-items: center; gap: 10px;
   }
   .notice-err { background: var(--err-soft); border-color: rgba(214, 54, 56, 0.25); color: var(--err); }
   .notice-info { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary-ink); }
@@ -48,12 +48,12 @@ __THEME_SHARED_CSS__
   }
   .endpoint-click:hover { background: var(--surface-low); }
   .ep-label {
-    font-size: 0.76rem; font-weight: 600; color: var(--muted);
+    font-size: 0.75rem; font-weight: 600; color: var(--muted);
     display: inline-flex; align-items: center; gap: 5px; margin-bottom: 3px;
   }
   .ep-label svg { width: 12.5px; height: 12.5px; stroke: currentColor; fill: none; stroke-width: 1.8; }
   .ep-url {
-    font-size: 1.18rem; font-weight: 700; letter-spacing: -0.01em;
+    font-size: 1.16rem; font-weight: 700; letter-spacing: -0.01em;
     word-break: break-all; line-height: 1.3;
   }
   .ep-url .ep-proto { color: var(--muted); font-weight: 500; }
@@ -70,10 +70,10 @@ __THEME_SHARED_CSS__
   }
   .code-bar .code-txt { flex: 1; min-width: 0; font-weight: 500; }
 
-  /* Native <details> Lookup Drawer (Ponytail zero-JS toggle) */
-  details.lookup-drawer { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+  /* Native <details> Lookup Drawer */
+  details.lookup-drawer { margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--border); }
   details.lookup-drawer summary {
-    cursor: pointer; list-style: none; font-size: 0.83rem; font-weight: 500; color: var(--muted);
+    cursor: pointer; list-style: none; font-size: 0.82rem; font-weight: 500; color: var(--muted);
     display: inline-flex; align-items: center; gap: 6px; user-select: none;
   }
   details.lookup-drawer summary::-webkit-details-marker { display: none; }
@@ -85,7 +85,7 @@ __THEME_SHARED_CSS__
   .lookup-body { margin-top: 10px; display: flex; gap: 8px; align-items: center; }
 
   /* Quota & Pool Cards Grid */
-  .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+  .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 10px; }
   .stat-tile {
     background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
     padding: 13px 15px; box-shadow: var(--shadow-card);
@@ -93,7 +93,7 @@ __THEME_SHARED_CSS__
   }
   .stat-tile.recessed { background: var(--surface-low); box-shadow: none; }
   .stat-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .stat-name { font-size: 0.88rem; font-weight: 600; line-height: 1.3; }
+  .stat-name { font-size: 0.87rem; font-weight: 600; line-height: 1.3; }
   .bar-track { height: 5px; border-radius: 999px; background: var(--track); overflow: hidden; margin-top: 2px; }
   .bar-fill { height: 100%; border-radius: 999px; background: var(--primary); transition: width .28s ease; }
 
@@ -136,6 +136,7 @@ __THEME_SHARED_CSS__
   @media (max-width: 640px) {
     .wrap { padding: 16px 12px 48px; }
     .ep-url { font-size: 1.02rem; }
+    .v-div { display: none; }
   }
 </style>
 </head>
@@ -143,13 +144,13 @@ __THEME_SHARED_CSS__
 <div class="wrap">
   <header class="topbar">
     <div class="brand">
-      <div class="brand-mark">ER</div>
+      <div class="brand-mark">雲</div>
       <div>
         <div class="brand-title">
-          <h1 id="siteTitle">Egg-Relay-ZY 公益站</h1>
+          <h1 id="siteTitle">雲妈小锅饭</h1>
           <span class="dot-st dot-ok" id="serviceDot">运行中</span>
         </div>
-        <div class="muted tnum" id="resetCountdown">太平洋时间 00:00 自动刷新 · 计算中...</div>
+        <div class="muted tnum" style="font-size:0.79rem;" id="resetCountdown">太平洋时间 00:00 自动刷新 · 计算中...</div>
       </div>
     </div>
     <div class="top-right">
@@ -161,13 +162,13 @@ __THEME_SHARED_CSS__
   <div id="errorBanner" class="notice notice-err hidden"></div>
   <div id="announcementBox" class="notice notice-info hidden"></div>
 
-  <!-- 1. GGGateway 核心接入与个人密钥总卡片 -->
+  <!-- 1. GGGateway Dashboard 核心总卡片 (Base URL + Key + Split Metrics) -->
   <section class="card">
     <div class="endpoint-hero">
       <div class="endpoint-click" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI 兼容接口地址')" title="点击复制接口地址">
         <div class="ep-label">
           <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-          <span>Base URL（点击复制）</span>
+          <span>Base URL</span>
         </div>
         <div class="ep-url mono tnum" id="heroEndpointDisplay">--</div>
       </div>
@@ -180,11 +181,11 @@ __THEME_SHARED_CSS__
     <div id="loginCard">
       <div class="kv-row">
         <div style="flex:1; min-width:220px;">
-          <div style="font-weight:600; font-size:0.94rem; margin-bottom:3px; display:flex; align-items:center; gap:6px;">
+          <div style="font-weight:600; font-size:0.93rem; margin-bottom:3px; display:flex; align-items:center; gap:6px;">
             <span>社区成员领取专属 Key</span>
-            <span class="tip" tabindex="0" data-tip="仅使用 Discord OAuth2 核验你是否已加入目标社区服务器，无需读取任何私信或敏感信息；每日太平洋时间 00:00 自动重置额度。">?</span>
+            <span class="tip" tabindex="0" data-tip="仅使用 Discord OAuth2 核验你是否已加入目标社区服务器，无需读取私信或敏感权限；每日太平洋时间 00:00 自动重置额度。">?</span>
           </div>
-          <div class="muted" id="guildHint">通过 Discord 验证服务器成员身份后自动发放个人 Key，太平洋时间 00:00 每日刷新。</div>
+          <div class="muted" id="guildHint">通过 Discord 验证服务器成员身份后即发专属 Key，太平洋时间 00:00 每日刷新。</div>
         </div>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
           <a class="btn btn-primary" id="discordLoginBtn" href="/auth/discord/login">Discord 验证并领取</a>
@@ -193,7 +194,7 @@ __THEME_SHARED_CSS__
       </div>
 
       <details class="lookup-drawer">
-        <summary>已有管理员手工发放的 Key？查询今日剩余额度</summary>
+        <summary>已有手工发放的 Key？查询今日剩余额度</summary>
         <div class="lookup-body">
           <input id="manualKeyInput" class="mono" placeholder="输入 sk-... 查询剩余次数" onkeydown="if(event.key==='Enter')lookupManualKey()" />
           <button class="btn btn-tonal" type="button" onclick="lookupManualKey()">查询</button>
@@ -207,8 +208,8 @@ __THEME_SHARED_CSS__
       <div class="kv-row" style="margin-bottom:8px;">
         <div>
           <div style="font-weight:600; font-size:0.92rem; display:flex; align-items:center; gap:6px;">
-            <span>我的专属 API Key</span>
-            <span class="tip" tabindex="0" data-tip="请勿公开分享个人 Key。怀疑泄露时可点击「重置 Key」，旧 Key 立即失效且保留今日已用账本。本站默认开启隐私隔离，不留存任何对话正文。">?</span>
+            <span>API Key</span>
+            <span class="tip" tabindex="0" data-tip="请勿公开分享个人 Key。若怀疑泄露可点击「重置 Key」，旧 Key 立即失效且保留今日已用账本。小锅饭默认开启隐私隔离，不留存任何对话正文。">?</span>
           </div>
           <div class="muted tnum" id="userMeta"></div>
         </div>
@@ -220,7 +221,27 @@ __THEME_SHARED_CSS__
       </div>
       <div class="code-bar mono">
         <span class="code-txt" id="myKeyDisplay">sk-••••••••</span>
-        <span class="badge b-primary">隐私隔离已开启</span>
+        <span class="badge b-primary">隐私隔离</span>
+      </div>
+    </div>
+
+    <hr class="g-div" />
+
+    <!-- GGGateway OverviewMetric 分栏指标栏 -->
+    <div class="metric-split">
+      <div class="metric-col">
+        <div class="metric-lbl">可用模型桶</div>
+        <div class="metric-val" id="heroBucketMetric">-- / --</div>
+      </div>
+      <div class="v-div"></div>
+      <div class="metric-col">
+        <div class="metric-lbl">号池平均余量</div>
+        <div class="metric-val" style="color:var(--primary-ink);" id="heroPoolPct">--%</div>
+      </div>
+      <div class="v-div"></div>
+      <div class="metric-col">
+        <div class="metric-lbl">本周期重置倒计时</div>
+        <div class="metric-val" id="heroCountdown">--:--:--</div>
       </div>
     </div>
   </section>
@@ -234,10 +255,10 @@ __THEME_SHARED_CSS__
     <div class="grid-cards" id="myQuotaGrid"></div>
   </div>
 
-  <!-- 3. 公益模型池实时健康 -->
+  <!-- 3. 模型目录与余量状态 -->
   <div class="sec-head">
     <span class="sec-title">模型池状态</span>
-    <span class="muted" style="font-size:0.78rem;">实时脱敏可用率</span>
+    <span class="muted" style="font-size:0.78rem;">太平洋 00:00 刷新</span>
   </div>
   <div class="grid-cards" id="poolStatusGrid">
     <div class="stat-tile"><span class="muted">正在同步模型池...</span></div>
@@ -367,7 +388,7 @@ function renderQuotaBoxes(containerId, snap, recessed = false) {
 }
 
 async function rotateKey() {
-  if (!confirm('确认重置你的公益 Key？旧 Key 会立即失效，今日已用次数不变。')) return;
+  if (!confirm('确认重置你的专属 Key？旧 Key 会立即失效，今日已用次数不变。')) return;
   const r = await fetch('/api/portal/rotate-key', { method: 'POST' });
   const j = await r.json();
   if (!r.ok || !j.ok) return showToast(j.message || '重置失败');
@@ -392,6 +413,13 @@ async function lookupManualKey() {
   }
   out.innerHTML = `<div class="muted tnum" style="margin-bottom:8px;">Key：<b>${escHtml(j.name)}</b> · 状态：${escHtml(j.quota.status)} · 限速：${escHtml(j.quota.rpm_limit)}/分</div><div class="grid-cards" id="manualQGrid"></div>`;
   renderQuotaBoxes('manualQGrid', j.quota, true);
+}
+
+function syncCountdownText() {
+  const cd = fmtCountdown(STATE.resetSec);
+  document.getElementById('resetCountdown').textContent = `太平洋 00:00 自动刷新 · 剩余 ${cd}`;
+  const hc = document.getElementById('heroCountdown');
+  if (hc) hc.textContent = cd;
 }
 
 async function loadPortal() {
@@ -432,8 +460,17 @@ async function loadPortal() {
   renderHeroEndpoint(STATE.baseOrigin);
 
   STATE.resetSec = Number(stRes.seconds_until_reset || 0);
+  syncCountdownText();
+
   const grid = document.getElementById('poolStatusGrid');
   const poolModels = stRes.buckets || [];
+  const okCount = poolModels.filter(m => m.health !== 'cooldown').length;
+  document.getElementById('heroBucketMetric').textContent = `${okCount} / ${poolModels.length}`;
+  const pctValues = poolModels.map(m => m.pool_remaining_pct).filter(v => v != null).map(Number);
+  document.getElementById('heroPoolPct').textContent = pctValues.length
+    ? Math.round(pctValues.reduce((a, b) => a + b, 0) / pctValues.length) + '%'
+    : '--%';
+
   if (poolModels.length) {
     grid.innerHTML = poolModels.map(m => {
       const dotCls = m.health === 'ok' ? 'dot-ok' : (m.health === 'busy' ? 'dot-warn' : 'dot-err');
@@ -473,8 +510,7 @@ async function loadPortal() {
 
 setInterval(() => {
   if (STATE.resetSec > 0) STATE.resetSec -= 1;
-  document.getElementById('resetCountdown').textContent =
-    `太平洋 00:00 自动刷新 · 剩余 ${fmtCountdown(STATE.resetSec)}`;
+  syncCountdownText();
 }, 1000);
 
 loadPortal();

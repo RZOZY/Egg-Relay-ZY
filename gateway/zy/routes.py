@@ -123,7 +123,7 @@ def build_zy_router(
             )
 
         return {
-            "site_title": store.get_setting("site_title", "Egg-Relay-ZY 公益发鸡蛋站"),
+            "site_title": store.get_setting("site_title", "雲妈小锅饭"),
             "site_announcement": store.get_setting("site_announcement", ""),
             "discord_guild_name": store.get_setting("discord_guild_name", "类脑服务器"),
             "discord_guild_invite_url": store.get_setting("discord_guild_invite_url", ""),
@@ -718,6 +718,52 @@ def build_zy_router(
             "live_model_count": len(live_ids),
             "reference_rows": live_rows,
         }
+
+    # ------------------------------------------------------------------ Native Independent Upstreams (赠金 / 外部 API)
+
+    async def _proxy_upstreams_req(
+        request: Request, method: str, path: str, *, json_body: Any = None, timeout: float = 15.0
+    ) -> Response:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        try:
+            r = await client.request(
+                method,
+                f"{get_upstream_url().rstrip('/')}{path}",
+                headers=_up_headers(),
+                json=json_body,
+                timeout=timeout,
+            )
+            data = r.json() if r.content else {"ok": r.status_code < 400}
+            return JSONResponse(data, status_code=r.status_code)
+        except Exception as exc:
+            return JSONResponse({"detail": f"独立上游请求失败: {exc}"}, status_code=502)
+
+    @router.get("/__zy/admin/upstreams")
+    async def admin_list_upstreams(request: Request) -> Response:
+        return await _proxy_upstreams_req(request, "GET", "/api/upstreams")
+
+    @router.post("/__zy/admin/upstreams")
+    async def admin_create_upstream(request: Request) -> Response:
+        body = await request.json()
+        return await _proxy_upstreams_req(request, "POST", "/api/upstreams", json_body=body, timeout=25.0)
+
+    @router.put("/__zy/admin/upstreams/{upstream_id}")
+    async def admin_update_upstream(request: Request, upstream_id: str) -> Response:
+        body = await request.json()
+        return await _proxy_upstreams_req(request, "PUT", f"/api/upstreams/{quote(upstream_id, safe='')}", json_body=body, timeout=25.0)
+
+    @router.delete("/__zy/admin/upstreams/{upstream_id}")
+    async def admin_delete_upstream(request: Request, upstream_id: str) -> Response:
+        return await _proxy_upstreams_req(request, "DELETE", f"/api/upstreams/{quote(upstream_id, safe='')}")
+
+    @router.post("/__zy/admin/upstreams/{upstream_id}/refresh")
+    async def admin_refresh_upstream(request: Request, upstream_id: str) -> Response:
+        return await _proxy_upstreams_req(request, "POST", f"/api/upstreams/{quote(upstream_id, safe='')}/refresh", timeout=25.0)
 
     # ------------------------------------------------------------------ Live Official AI Studio Web Login (CDP Screencast)
 

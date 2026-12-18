@@ -47,7 +47,7 @@ def render_windows_ps1(*, gateway_url: str, sync_token: str, name_prefix: str = 
     """Render a self-contained PowerShell 5.1+ script using built-in .NET ClientWebSocket."""
     gw = gateway_url.rstrip("/")
     safe_prefix = name_prefix.replace("'", "''")
-    return rf"""# Egg-Relay-ZY 本地官方 AI Studio 登录自动抓号同步工具（零依赖 / 支持 YubiKey & Passkey）
+    return rf"""# 雲妈小锅饭 本地官方 AI Studio 登录自动抓号同步工具（零依赖 / 支持 YubiKey & Passkey）
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -59,7 +59,7 @@ $CdpPort = 9229
 $ProfileDir = Join-Path $env:LOCALAPPDATA 'EggRelayZY\LoginBrowserProfile'
 
 Write-Host '======================================================' -ForegroundColor Cyan
-Write-Host '  Egg-Relay-ZY 本地官方 AI Studio 登录自动同步工具' -ForegroundColor Yellow
+Write-Host '  雲妈小锅饭 · 本地官方 AI Studio 登录自动同步工具' -ForegroundColor Yellow
 Write-Host '  * 本机正版 Chrome/Edge，原生支持 YubiKey / Passkey' -ForegroundColor Green
 Write-Host '  * 自动等待登录态与旋转凭据就绪，严格按域过滤精准导入' -ForegroundColor Green
 Write-Host '======================================================' -ForegroundColor Cyan
@@ -289,6 +289,6 @@ def render_windows_bat(*, gateway_url: str, sync_token: str, name_prefix: str = 
     return (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
-        "title Egg-Relay-ZY 本地官方 AI Studio 登录同步\r\n"
+        "title 雲妈小锅饭 · 本地官方 AI Studio 登录同步\r\n"
         f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {b64}\r\n"
     )

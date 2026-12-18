@@ -1,12 +1,11 @@
-"""Egg-Relay-ZY Unified Admin Console UI (GGGateway minimalist pale-teal style + 3-mode theme).
+"""雲妈小锅饭 Unified Admin Console UI (GGGateway Accounts/Dashboard minimalist pale-teal style + 3-mode theme).
 
 Design principles:
-- Strict 2-zone sidebar separation:
-  1) 日常管理（Google 账号池 / 群友与分 Key / 模型与订阅表 / 500G 出口代理）
-  2) 监控与运维（VPS 与号池监控 / 隐私调用日志 / 站点与 Discord / 迁机与服务日志）
-- Clean monochrome SVG line icons, 6px tonal badges, tabular numerals, and pale-teal surfaces.
+- Single unified console (absorbs independent upstreams CRUD; eliminates split-brain dual admin UI).
+- Authentic GGGateway patterns: Pool Summary GatewayCard + PoolHealth multi-segment bar,
+  AccountCard grid with Pill Switches & recessed copyable email bars, centered EmptyState,
+  6px tonal badges, DotStatusText, and tabular numerals.
 - Strictly 3 theme modes (`浅色` / `深色` / `跟随系统`) shared via `ui_theme.py`.
-- All verbose explanations collapsed into viewport-clamped `?` tooltips (`#zyTipBox`).
 """
 
 from __future__ import annotations
@@ -24,16 +23,16 @@ ADMIN_ZY_HTML = (
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Egg-Relay-ZY 控制台</title>
+<title>雲妈小锅饭 · 管理控制台</title>
 __THEME_BOOT_SCRIPT__
 <style>
 __THEME_SHARED_CSS__
 
   body { display: flex; min-height: 100vh; font-size: 14px; }
 
-  /* Sidebar Rail (GGGateway minimalist navigation) */
+  /* Sidebar Rail */
   nav.sidebar {
-    width: 244px; flex-shrink: 0; background: var(--side); border-right: 1px solid var(--border);
+    width: 242px; flex-shrink: 0; background: var(--side); border-right: 1px solid var(--border);
     padding: 16px 12px; display: flex; flex-direction: column; gap: 3px;
     position: sticky; top: 0; height: 100vh; overflow-y: auto;
   }
@@ -42,7 +41,7 @@ __THEME_SHARED_CSS__
     padding: 4px 8px 14px; border-bottom: 1px solid var(--border); margin-bottom: 6px;
   }
   .logo-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .logo-text { font-size: 0.98rem; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
+  .logo-text { font-size: 1rem; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
   .nav-group {
     font-size: 0.72rem; font-weight: 600; letter-spacing: 0.04em;
     color: var(--muted); padding: 11px 10px 4px;
@@ -122,7 +121,48 @@ __THEME_SHARED_CSS__
     background: linear-gradient(180deg, var(--primary-soft), var(--surface) 78%);
     border-color: var(--primary-border);
   }
-  .hero-tile strong { font-size: 0.93rem; font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .hero-tile strong { font-size: 0.92rem; font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+  /* GGGateway AccountCard Grid (Accounts.kt) */
+  .acc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+  .acc-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    padding: 15px 16px; box-shadow: var(--shadow-card);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .acc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .acc-id-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .acc-idx {
+    width: 22px; height: 22px; border-radius: 7px; background: var(--surface-high);
+    color: var(--muted); font-size: 0.74rem; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .acc-title { font-weight: 600; font-size: 0.94rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .email-pill {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: var(--surface-low); border: 1px solid var(--border);
+    border-radius: 9px; padding: 7px 10px; font-size: 0.81rem; color: var(--muted);
+  }
+  .email-pill svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.75; flex-shrink: 0; }
+  .email-pill .em-txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  .icon-btn {
+    appearance: none; border: 0; background: transparent; color: var(--muted);
+    padding: 3px 5px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center;
+  }
+  .icon-btn:hover { background: var(--surface-high); color: var(--text); }
+  .usage-strip {
+    flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: var(--surface-low); border-radius: 9px; padding: 6.5px 10px;
+    font-size: 0.79rem;
+  }
+
+  /* Divided List Rows (Independent Upstreams) */
+  .up-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 12px 2px; border-bottom: 1px solid var(--border);
+  }
+  .up-row:last-child { border-bottom: 0; padding-bottom: 2px; }
+  .up-row:first-child { padding-top: 2px; }
 
   /* Clean Hairline Tables */
   table { width: 100%; border-collapse: collapse; font-size: 0.83rem; font-variant-numeric: tabular-nums; }
@@ -169,8 +209,8 @@ __THEME_SHARED_CSS__
 <body>
 <div class="mobile-top">
   <div class="logo-left">
-    <span class="brand-mark">ER</span>
-    <span class="logo-text">Egg-Relay-ZY</span>
+    <span class="brand-mark">雲</span>
+    <span class="logo-text">雲妈小锅饭</span>
   </div>
   __THEME_SWITCHER_HTML__
 </div>
@@ -178,46 +218,46 @@ __THEME_SHARED_CSS__
 <nav class="sidebar" aria-label="主导航">
   <div class="logo-bar">
     <div class="logo-left">
-      <span class="brand-mark">ER</span>
+      <span class="brand-mark">雲</span>
       <div>
-        <div class="logo-text">Egg-Relay-ZY</div>
+        <div class="logo-text">雲妈小锅饭</div>
         <div class="muted" style="font-size:0.72rem;">管理控制台</div>
       </div>
     </div>
   </div>
 
   <div class="nav-group">日常管理</div>
-  <button class="nav-btn active" onclick="showTab('accounts', this)">
+  <button class="nav-btn active" id="nav-accounts" onclick="showTab('accounts', this)">
     <svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
     <span>Google 账号池</span>
   </button>
-  <button class="nav-btn" onclick="showTab('keys', this)">
+  <button class="nav-btn" id="nav-keys" onclick="showTab('keys', this)">
     <svg viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
     <span>群友与分 Key</span>
   </button>
-  <button class="nav-btn" onclick="showTab('models', this)">
+  <button class="nav-btn" id="nav-models" onclick="showTab('models', this)">
     <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M20 9h2M20 14h2M2 9h2M2 14h2"/></svg>
     <span>模型与订阅表</span>
   </button>
-  <button class="nav-btn" onclick="showTab('mihomo', this)">
+  <button class="nav-btn" id="nav-mihomo" onclick="showTab('mihomo', this)">
     <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
     <span>500G 出口代理</span>
   </button>
 
   <div class="nav-group">监控与运维</div>
-  <button class="nav-btn" onclick="showTab('monitor', this)">
+  <button class="nav-btn" id="nav-monitor" onclick="showTab('monitor', this)">
     <svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
     <span>VPS 与号池监控</span>
   </button>
-  <button class="nav-btn" onclick="showTab('logs', this)">
+  <button class="nav-btn" id="nav-logs" onclick="showTab('logs', this)">
     <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg>
     <span>隐私调用日志</span>
   </button>
-  <button class="nav-btn" onclick="showTab('settings', this)">
+  <button class="nav-btn" id="nav-settings" onclick="showTab('settings', this)">
     <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
     <span>站点与 Discord</span>
   </button>
-  <button class="nav-btn" onclick="showTab('ops', this)">
+  <button class="nav-btn" id="nav-ops" onclick="showTab('ops', this)">
     <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
     <span>迁机与服务日志</span>
   </button>
@@ -226,11 +266,7 @@ __THEME_SHARED_CSS__
     __THEME_SWITCHER_HTML__
     <a class="nav-btn" href="/portal" target="_blank">
       <svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-      <span>打开群友门户</span>
-    </a>
-    <a class="nav-btn" href="/upstream/#/accounts" target="_blank">
-      <svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-      <span>上游原版高级页</span>
+      <span>打开小锅饭门户</span>
     </a>
     <button class="nav-btn" onclick="logoutAdmin()">
       <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
@@ -240,7 +276,7 @@ __THEME_SHARED_CSS__
 </nav>
 
 <main>
-  <!-- ==================== 1. GOOGLE 账号池 ==================== -->
+  <!-- ==================== 1. GOOGLE 账号池 (GGGateway AccountsScreen 范式) ==================== -->
   <section id="tab-accounts" class="panel active">
     <div class="page-head">
       <h2>
@@ -254,6 +290,25 @@ __THEME_SHARED_CSS__
       </div>
     </div>
 
+    <!-- GGGateway Accounts 顶部号池健康总卡 -->
+    <div class="card">
+      <div class="row-flex" style="justify-content:space-between; align-items:center;">
+        <div style="display:flex; align-items:baseline; gap:8px;">
+          <span class="tnum" style="font-size:1.55rem; font-weight:700;" id="accAvailHero">0</span>
+          <span class="muted tnum" id="accTotalHero">/ 0 可参与调度</span>
+        </div>
+        <button class="sec-link" type="button" onclick="showTab('monitor', document.getElementById('nav-monitor'))">
+          <span class="tnum" id="accTodayHero" style="margin-right:4px;">今日 0 次</span> · 查看全池额度 ›
+        </button>
+      </div>
+      <div class="pool-bar" id="accPoolBar" style="margin-top:11px;">
+        <div class="pool-seg" style="width:100%; background:var(--track);"></div>
+      </div>
+    </div>
+
+    <div class="sec-head">
+      <span class="sec-title">添加账号</span>
+    </div>
     <div class="hero-actions">
       <div class="hero-tile recommended">
         <div>
@@ -286,13 +341,11 @@ __THEME_SHARED_CSS__
       </div>
     </div>
 
-    <div class="card">
-      <h3>
-        <span class="h-title">已入库账号 <span class="tip" tabindex="0" data-tip="支持混合放入 Pro 与 Ultra 账号。默认按 quota_balanced 策略对每个模型按剩余比例均衡调度，单模型 429 仅冷却该模型。">?</span></span>
-        <span class="muted tnum" id="accCountLabel"></span>
-      </h3>
-      <div style="overflow-x:auto;"><table id="accountsTable"></table></div>
+    <div class="sec-head">
+      <span class="sec-title">已入库账号 <span class="tip" tabindex="0" data-tip="支持混合放入 Pro 与 Ultra 账号。默认按 quota_balanced 策略对每个模型按剩余比例均衡调度，单模型 429 仅冷却该模型。">?</span></span>
+      <span class="muted tnum" id="accCountLabel"></span>
     </div>
+    <div id="accountsContainer"></div>
   </section>
 
   <!-- ==================== 2. 群友与分 KEY ==================== -->
@@ -317,18 +370,18 @@ __THEME_SHARED_CSS__
 
     <div class="card">
       <h3>
-        <span class="h-title">全站 API Key 列表 <span class="tip" tabindex="0" data-tip="可独立启停、切换隐私正文留存或删除任意 Key。">?</span></span>
+        <span class="h-title">全站 API Key 列表 <span class="tip" tabindex="0" data-tip="可直接拨动开关启停任意 Key，或切换单 Key 隐私隔离状态。">?</span></span>
       </h3>
       <div style="overflow-x:auto;"><table id="allKeysTable"></table></div>
     </div>
   </section>
 
-  <!-- ==================== 3. 模型与订阅规则表 ==================== -->
+  <!-- ==================== 3. 模型、配额与独立上游 ==================== -->
   <section id="tab-models" class="panel">
     <div class="page-head">
       <h2>
         模型配额与订阅规则
-        <span class="tip" tabindex="0" data-tip="先对照上方 Google AI Studio 实时同步的模型权限、次数与 Token 上限参考表，再在下方调整群友每日公益默认配额（太平洋时间 00:00 自动重置）。">?</span>
+        <span class="tip" tabindex="0" data-tip="先对照上方 Google AI Studio 实时同步的模型权限、次数与 Token 上限参考表，再在下方调整群友每日公益默认配额与独立赠金上游。">?</span>
       </h2>
       <button class="btn btn-tonal" onclick="loadModelsTab()">同步实时模型</button>
     </div>
@@ -343,18 +396,19 @@ __THEME_SHARED_CSS__
 
     <div class="card">
       <h3>
-        <span class="h-title">公益站每日默认配额桶 <span class="tip" tabindex="0" data-tip="默认 4C / 4N / 4H / 3.1-Pro 各 25 次，Flash / Flash-Lite / Gemma 各 50 次，Nano Banana 生图 10 次。修改后即时生效。">?</span></span>
+        <span class="h-title">小锅饭每日默认配额桶 <span class="tip" tabindex="0" data-tip="默认 4C / 4N / 4H / 3.1-Pro 各 25 次，Flash / Flash-Lite / Gemma 各 50 次，Nano Banana 生图 10 次。修改后即时生效。">?</span></span>
         <button class="btn btn-tonal btn-sm" onclick="openModal('modalBucket')">新增 / 编辑模型桶</button>
       </h3>
       <div class="grid-4" id="bucketsGrid" style="margin-bottom:0;"></div>
     </div>
 
+    <!-- 原生收编：外部 API / 赠金独立上游（无需再跳第二套后台） -->
     <div class="card">
       <h3>
-        <span class="h-title">外部 API / 赠金上游接口（预留） <span class="tip" tabindex="0" data-tip="后续接入 Google Cloud 赠金、官方 Gemini API Key 或第三方 OpenAI 兼容额度时，可与个人账号池统一对外分发。">?</span></span>
-        <a class="btn btn-ghost btn-sm" href="/upstream/#/upstreams" target="_blank">打开独立上游管理 ↗</a>
+        <span class="h-title">外部 API / 赠金独立上游 <span class="tip" tabindex="0" data-tip="接入 Google Cloud 赠金、官方 Gemini API Key 或任何 OpenAI 兼容中转上游。设置前缀（如 bonus-）后，群友请求 bonus-模型名 即可自动路由到该上游，与个人账号池无缝并存。">?</span></span>
+        <button class="btn btn-tonal btn-sm" onclick="openUpstreamModal()">新增独立上游</button>
       </h3>
-      <div class="muted">当前由个人 Pro / Ultra 账号池供电；独立 API / 赠金上游接口已预留就绪，随时可接入。</div>
+      <div id="upstreamsBox" class="muted">加载中...</div>
     </div>
   </section>
 
@@ -451,8 +505,8 @@ __THEME_SHARED_CSS__
           <input id="set_site_title" />
         </div>
         <div>
-          <label class="fld">公网域名 Base URL <span class="tip" tabindex="0" data-tip="绑定固定域名后填写（如 https://egg.yourdomain.me）；留空则自动沿用当前访问地址。">?</span></label>
-          <input id="set_public_base_url" placeholder="https://egg.yourdomain.me" />
+          <label class="fld">公网域名 Base URL <span class="tip" tabindex="0" data-tip="绑定固定域名后填写（如 https://yunma.yourdomain.me）；留空则自动沿用当前访问地址。">?</span></label>
+          <input id="set_public_base_url" placeholder="https://yunma.yourdomain.me" />
         </div>
         <div>
           <label class="fld">Discord Client ID <span class="tip" tabindex="0" data-tip="在 Discord Developer Portal 创建 Application -> OAuth2 复制 Client ID，无需拉 Bot 进群。">?</span></label>
@@ -578,21 +632,6 @@ __THEME_SHARED_CSS__
   </div>
 </div>
 
-<div class="modal-bg" id="modalExtGuide" onclick="if(event.target===this)closeModal('modalExtGuide')">
-  <div class="modal">
-    <h3><span>浏览器抓号插件说明</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalExtGuide')">✕</button></h3>
-    <ol style="padding-left:18px; line-height:1.8; font-size:0.88rem;">
-      <li>下载插件压缩包并解压到固定文件夹。</li>
-      <li>打开浏览器扩展页（<code>edge://extensions</code> 或 <code>chrome://extensions</code>），开启<b>开发人员模式</b> → <b>加载解压缩的扩展</b>。</li>
-      <li>登录 <code>aistudio.google.com</code> 后点击扩展复制 Cookie JSON，粘贴至「导入账号」即可自动探测入库。</li>
-    </ol>
-    <div class="row-flex" style="justify-content:flex-end; margin-top:12px;">
-      <a class="btn btn-primary btn-sm" href="/__zy/admin/extension/download">下载插件 (.zip)</a>
-      <button class="btn btn-ghost btn-sm" onclick="closeModal('modalExtGuide');openModal('modalImportAcc')">去粘贴导入</button>
-    </div>
-  </div>
-</div>
-
 <div class="modal-bg" id="modalImportAcc" onclick="if(event.target===this)closeModal('modalImportAcc')">
   <div class="modal">
     <h3><span>导入 Google 账号（自动探测多号与档位）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalImportAcc')">✕</button></h3>
@@ -666,12 +705,30 @@ __THEME_SHARED_CSS__
     <div class="grid-2" style="gap:10px;">
       <div><label class="fld">桶 ID（如 4C / 3.8-Flash）</label><input id="bkId" /></div>
       <div><label class="fld">展示名称</label><input id="bkName" /></div>
-      <div><label class="fld">公益默认日额（0=关闭, -1=不限）</label><input id="bkLimit" type="number" value="25" /></div>
+      <div><label class="fld">每日默认额度（0=关闭, -1=不限）</label><input id="bkLimit" type="number" value="25" /></div>
       <div><label class="fld">匹配关键词（逗号分隔）</label><input id="bkPatterns" /></div>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalBucket')">取消</button>
       <button class="btn btn-primary" onclick="saveBucket()">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalUpstream" onclick="if(event.target===this)closeModal('modalUpstream')">
+  <div class="modal">
+    <h3><span id="upModalTitle">新增外部 API / 赠金独立上游</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalUpstream')">✕</button></h3>
+    <input type="hidden" id="upId" />
+    <div class="grid-2" style="gap:10px;">
+      <div><label class="fld">上游名称</label><input id="upName" placeholder="如 GCP 赠金池" /></div>
+      <div><label class="fld">模型路由前缀 <span class="tip" tabindex="0" data-tip="例如填 bonus-，则下游请求 bonus-gemini-2.5-pro 时会自动剥离前缀转发至该上游。">?</span></label><input id="upPrefix" class="mono" placeholder="如 bonus-" /></div>
+      <div style="grid-column: 1 / -1;"><label class="fld">接口 Base URL（OpenAI 兼容 `/v1` 地址）</label><input id="upBaseUrl" class="mono" placeholder="https://generativelanguage.googleapis.com/v1beta/openai" /></div>
+      <div><label class="fld">API Key</label><input id="upApiKey" type="password" class="mono" placeholder="sk-... 或 AIza..." /></div>
+      <div><label class="fld">最大并发数</label><input id="upMaxConc" type="number" min="1" value="4" /></div>
+    </div>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalUpstream')">取消</button>
+      <button class="btn btn-primary" onclick="saveUpstream()">保存上游</button>
     </div>
   </div>
 </div>
@@ -689,7 +746,7 @@ async function api(url, opts = {}) {
   const r = await fetch(url, opts);
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await r.json() : await r.text();
-  if (!r.ok) throw new Error((data && (data.detail || data.message || data.error)) || `HTTP ${r.status}`);
+  if (!r.ok) throw new Error((data && (data.detail || data.message || (data.error && data.error.message) || data.error)) || `HTTP ${r.status}`);
   return data;
 }
 function toast(msg) {
@@ -717,6 +774,7 @@ function escAttr(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 window._BUCKETS = [];
+window._UPSTREAMS = [];
 
 function showTab(name, btn) {
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -744,37 +802,95 @@ async function logoutAdmin() {
   window.location.href = '/login';
 }
 
-/* ==================== 1. ACCOUNTS ==================== */
+/* ==================== 1. ACCOUNTS (GGGateway Accounts.kt Card Pattern) ==================== */
 async function loadAccountsTab() {
   try {
     const d = await api('/__zy/admin/accounts');
     const accs = d.accounts || [];
-    document.getElementById('accCountLabel').textContent = `共 ${accs.length} 个账号`;
-    const rows = accs.map(a => {
+    const total = accs.length;
+    const okCount = accs.filter(a => a.enabled && !a.session_expired).length;
+    const warnCount = accs.filter(a => !a.enabled && !a.session_expired).length;
+    const errCount = accs.filter(a => a.session_expired).length;
+    const todayCalls = accs.reduce((sum, a) => sum + Number(a.today_total_requests || 0), 0);
+
+    document.getElementById('accAvailHero').textContent = String(okCount);
+    document.getElementById('accTotalHero').textContent = `/ ${total} 可参与调度`;
+    document.getElementById('accTodayHero').textContent = `今日 ${todayCalls} 次`;
+    document.getElementById('accCountLabel').textContent = `共 ${total} 个账号`;
+
+    const bar = document.getElementById('accPoolBar');
+    if (!total) {
+      bar.innerHTML = '<div class="pool-seg" style="width:100%; background:var(--track);"></div>';
+    } else {
+      const segs = [];
+      if (okCount) segs.push(`<div class="pool-seg" style="width:${(okCount/total)*100}%; background:var(--ok);"></div>`);
+      if (warnCount) segs.push(`<div class="pool-seg" style="width:${(warnCount/total)*100}%; background:var(--warn);"></div>`);
+      if (errCount) segs.push(`<div class="pool-seg" style="width:${(errCount/total)*100}%; background:var(--err);"></div>`);
+      bar.innerHTML = segs.join('');
+    }
+
+    const box = document.getElementById('accountsContainer');
+    if (!total) {
+      box.innerHTML = `
+        <div class="card">
+          <div class="empty-state">
+            <div class="empty-icon">
+              <svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            </div>
+            <div class="empty-title">暂无 Google 账号</div>
+            <div class="empty-sub">添加 Pro 或 Ultra 个人账号后即可自动按比例均衡调度，支持本地官登一键抓号或粘贴 Cookie。</div>
+            <div class="row-flex" style="margin-top:6px;">
+              <a class="btn btn-primary" href="/__zy/admin/accounts/local-login-bat" onclick="toast('已下载，双击运行登录即可')">下载本地官登器 (.bat)</a>
+              <button class="btn btn-ghost" onclick="openModal('modalImportAcc')">粘贴 Cookie</button>
+            </div>
+          </div>
+        </div>`;
+      return;
+    }
+
+    box.innerHTML = '<div class="acc-grid">' + accs.map((a, idx) => {
       const t = (a.tier || 'Free');
       const tCls = t.toLowerCase().includes('ultra') ? 'b-ultra' : (t.toLowerCase() === 'pro' ? 'b-info' : 'b-dim');
-      const stBadge = a.session_expired ? '<span class="dot-st dot-err">Cookie 失效</span>' :
-                      (!a.enabled ? '<span class="dot-st dot-warn">已停用</span>' : '<span class="dot-st dot-ok">在线可用</span>');
-      const primaryAcc = (a.email && (!a.name || a.name === 'Google')) ? a.email : (a.name || a.email || a.id);
-      const subAcc = (a.email && primaryAcc !== a.email)
-        ? a.email
-        : (a.email ? `${a.name || 'Google'} · ${a.id}` : `未检测邮箱 · ${a.id}`);
-      return `<tr>
-        <td><b>${escAttr(primaryAcc)}</b><div class="muted mono" style="font-size:0.76rem;">${escAttr(subAcc)}</div></td>
-        <td><span class="badge ${tCls}">${escAttr(t)}</span></td>
-        <td>${stBadge}</td>
-        <td>${a.today_total_requests || 0} 次 <span class="tok-sub">${fmtTok(a.today_total_tokens)} tok</span></td>
-        <td class="row-flex">
-          <button class="btn btn-ghost btn-sm" onclick="accAction('${escAttr(a.id)}','toggle')">${a.enabled ? '停用' : '启用'}</button>
-          <button class="btn btn-ghost btn-sm" onclick="accAction('${escAttr(a.id)}','detect_tier')">测档位</button>
-          <button class="btn btn-ghost btn-sm" onclick="accAction('${escAttr(a.id)}','clear_cooldown')">清冷却</button>
-          <button class="btn btn-red btn-sm" onclick="if(confirm('确认删除该账号？'))accAction('${escAttr(a.id)}','delete')">删除</button>
-        </td>
-      </tr>`;
-    }).join('');
-    document.getElementById('accountsTable').innerHTML =
-      '<thead><tr><th>账号 / 邮箱</th><th>订阅档位</th><th>状态</th><th>今日消耗</th><th>操作</th></tr></thead><tbody>' +
-      (rows || '<tr><td colspan="5" class="muted" style="padding:20px 10px;">尚未添加 Google 账号，点击上方「本地官登一键抓号」或「粘贴 Cookie」即可快速入库。</td></tr>') + '</tbody>';
+      const stDot = a.session_expired ? '<span class="dot-st dot-err">Cookie 失效</span>' :
+                    (!a.enabled ? '<span class="dot-st dot-warn">已停用</span>' : '<span class="dot-st dot-ok">在线可用</span>');
+      const email = a.email || '';
+      const title = (a.name && a.name !== 'Google') ? a.name : (email || a.id);
+      return `
+        <div class="acc-card">
+          <div class="acc-top">
+            <div class="acc-id-row">
+              <span class="acc-idx tnum">${idx + 1}</span>
+              <span class="acc-title">${escAttr(title)}</span>
+              <span class="badge ${tCls}">${escAttr(t)}</span>
+            </div>
+            <button type="button" role="switch" class="g-switch" aria-checked="${a.enabled ? 'true' : 'false'}"
+              title="${a.enabled ? '点击停用账号' : '点击启用账号'}"
+              onclick="accAction('${escAttr(a.id)}','toggle')"></button>
+          </div>
+          <div class="row-flex" style="justify-content:space-between;">
+            ${stDot}
+            <span class="muted mono" style="font-size:0.74rem;">${escAttr(a.id)}</span>
+          </div>
+          <div class="email-pill">
+            <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+            <span class="em-txt mono">${escAttr(email || '邮箱待探测')}</span>
+            ${email ? `<button class="icon-btn" type="button" title="复制邮箱" data-em="${escAttr(email)}" onclick="navigator.clipboard.writeText(this.dataset.em);toast('已复制邮箱')">
+              <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            </button>` : ''}
+          </div>
+          <div class="row-flex" style="justify-content:space-between;">
+            <div class="usage-strip tnum">
+              <span class="muted">本周期调用</span>
+              <b>${a.today_total_requests || 0} 次 · ${fmtTok(a.today_total_tokens)} tok</b>
+            </div>
+          </div>
+          <div class="row-flex" style="justify-content:flex-end;">
+            <button class="btn btn-tonal btn-sm" onclick="accAction('${escAttr(a.id)}','detect_tier')">测档位</button>
+            <button class="btn btn-ghost btn-sm" onclick="accAction('${escAttr(a.id)}','clear_cooldown')">清冷却</button>
+            <button class="btn btn-red btn-sm" onclick="if(confirm('确认删除该账号？'))accAction('${escAttr(a.id)}','delete')">删除</button>
+          </div>
+        </div>`;
+    }).join('') + '</div>';
   } catch (e) { toast('读取账号池失败: ' + e.message); }
 }
 async function doImportAccounts() {
@@ -800,7 +916,7 @@ async function accAction(id, action) {
     await api(`/__zy/admin/accounts/${id}/action`, {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action })
     });
-    toast('操作成功');
+    toast('操作已生效');
     loadAccountsTab();
   } catch (e) { toast(e.message); }
 }
@@ -819,7 +935,7 @@ async function loadKeysTab() {
         <td>${escAttr(u.custom_rpm_limit ?? '默认')}</td>
         <td>${u.is_banned ? '<span class="badge b-err">已封禁</span>' : '<span class="badge b-ok">正常</span>'}</td>
         <td class="row-flex">
-          <button class="btn btn-ghost btn-sm" data-did="${escAttr(u.discord_id)}" data-uname="${escAttr(u.global_name || u.username)}" onclick="openEditUser(this.dataset.did, this.dataset.uname)">调额度</button>
+          <button class="btn btn-tonal btn-sm" data-did="${escAttr(u.discord_id)}" data-uname="${escAttr(u.global_name || u.username)}" onclick="openEditUser(this.dataset.did, this.dataset.uname)">调额度</button>
           <button class="btn ${u.is_banned ? 'btn-green' : 'btn-red'} btn-sm" onclick="toggleBan('${escAttr(u.discord_id)}', ${!u.is_banned})">${u.is_banned ? '解封' : '封禁'}</button>
         </td>
       </tr>`;
@@ -832,19 +948,27 @@ async function loadKeysTab() {
       const stCls = k.status_label === 'active' ? 'b-ok' : (k.status_label === 'disabled' ? 'b-warn' : 'b-err');
       return `<tr>
         <td><b>${escAttr(k.name)}</b><div class="muted mono" style="font-size:0.76rem;">${escAttr(k.owner_type)} · ${escAttr(k.key_preview)}</div></td>
-        <td><span class="badge ${stCls}">${escAttr(k.status_label)}</span></td>
+        <td>
+          <div class="row-flex">
+            <button type="button" role="switch" class="g-switch" aria-checked="${k.enabled ? 'true' : 'false'}"
+              onclick="toggleKeyField(${k.id}, 'enabled', ${!k.enabled})" title="启停该 Key"></button>
+            <span class="badge ${stCls}">${escAttr(k.status_label)}</span>
+          </div>
+        </td>
         <td>${k.total_used} / ${k.total_limit < 0 ? '∞' : k.total_limit}</td>
-        <td>${k.save_payload ? '<span class="badge b-warn">存正文</span>' : '<span class="badge b-primary">隐私隔离</span>'}</td>
+        <td>
+          <button class="btn ${k.save_payload ? 'btn-ghost' : 'btn-tonal'} btn-sm" onclick="toggleKeyField(${k.id}, 'save_payload', ${!k.save_payload})">
+            ${k.save_payload ? '存正文' : '隐私隔离'}
+          </button>
+        </td>
         <td class="row-flex">
           <button class="btn btn-tonal btn-sm" data-kv="${escAttr(k.key_value)}" onclick="navigator.clipboard.writeText(this.dataset.kv);toast('已复制 Key')">复制</button>
-          <button class="btn btn-ghost btn-sm" onclick="toggleKeyField(${k.id}, 'enabled', ${!k.enabled})">${k.enabled ? '停用' : '启用'}</button>
-          <button class="btn btn-ghost btn-sm" onclick="toggleKeyField(${k.id}, 'save_payload', ${!k.save_payload})">切隐私</button>
           <button class="btn btn-red btn-sm" onclick="deleteKey(${k.id})">删除</button>
         </td>
       </tr>`;
     }).join('');
     document.getElementById('allKeysTable').innerHTML =
-      '<thead><tr><th>Key 备注</th><th>状态</th><th>累计用量</th><th>隐私</th><th>操作</th></tr></thead><tbody>' +
+      '<thead><tr><th>Key 备注</th><th>启用状态</th><th>累计用量</th><th>隐私策略</th><th>操作</th></tr></thead><tbody>' +
       (kRows || '<tr><td colspan="5" class="muted">暂无 API Key</td></tr>') + '</tbody>';
   } catch (e) { toast(e.message); }
 }
@@ -926,10 +1050,13 @@ async function toggleBan(did, ban) {
   } catch (e) { toast(e.message); }
 }
 
-/* ==================== 3. MODELS & TIER REFERENCE ==================== */
+/* ==================== 3. MODELS, BUCKETS & INDEPENDENT UPSTREAMS ==================== */
 async function loadModelsTab() {
   try {
-    const d = await api('/__zy/admin/tier-reference');
+    const [d, upRes] = await Promise.all([
+      api('/__zy/admin/tier-reference'),
+      api('/__zy/admin/upstreams').catch(() => ({ upstreams: [] })),
+    ]);
     window._BUCKETS = d.buckets || [];
     document.getElementById('bucketsGrid').innerHTML = window._BUCKETS.map((b, idx) => `
       <div class="kpi">
@@ -963,8 +1090,97 @@ async function loadModelsTab() {
     }).join('');
     document.getElementById('tierRefTable').innerHTML =
       '<thead><tr><th>模型家族</th><th>最低订阅</th><th>Free</th><th>Plus</th><th>Pro</th><th>Ultra / 20X</th></tr></thead><tbody>' + rows + '</tbody>';
+
+    renderUpstreamsList(upRes.upstreams || []);
   } catch (e) { toast(e.message); }
 }
+function renderUpstreamsList(list) {
+  window._UPSTREAMS = list;
+  const box = document.getElementById('upstreamsBox');
+  if (!list.length) {
+    box.innerHTML = '<div class="muted">当前使用 Google 个人账号池供电；获得赠金或外部 OpenAI 兼容 API Key 时，点击右上角「新增独立上游」即可直接接入分流。</div>';
+    return;
+  }
+  box.innerHTML = list.map((u, idx) => {
+    const mCount = Array.isArray(u.models) ? u.models.length : (u.model_count || 0);
+    return `<div class="up-row">
+      <div style="min-width:200px; flex:1;">
+        <div class="row-flex" style="gap:6px;">
+          <b>${escAttr(u.name || u.id)}</b>
+          <span class="badge b-primary mono">${escAttr(u.prefix || '')}*</span>
+          <span class="badge b-dim tnum">${mCount} 模型 · 并发 ${u.max_concurrency || 1}</span>
+        </div>
+        <div class="muted mono" style="font-size:0.77rem; margin-top:3px;">${escAttr(u.base_url || '')}</div>
+      </div>
+      <div class="row-flex">
+        <button type="button" role="switch" class="g-switch" aria-checked="${u.enabled ? 'true' : 'false'}"
+          title="启停该独立上游" onclick="toggleUpstream('${escAttr(u.id)}', ${!u.enabled})"></button>
+        <button class="btn btn-tonal btn-sm" onclick="refreshUpstream('${escAttr(u.id)}')">刷新模型</button>
+        <button class="btn btn-ghost btn-sm" onclick="openUpstreamModal(window._UPSTREAMS[${idx}])">编辑</button>
+        <button class="btn btn-red btn-sm" onclick="deleteUpstream('${escAttr(u.id)}')">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+function openUpstreamModal(u = null) {
+  document.getElementById('upId').value = u ? (u.id || '') : '';
+  document.getElementById('upModalTitle').textContent = u ? '编辑独立上游' : '新增外部 API / 赠金独立上游';
+  document.getElementById('upName').value = u ? (u.name || '') : '';
+  document.getElementById('upPrefix').value = u ? (u.prefix || '') : 'bonus-';
+  document.getElementById('upBaseUrl').value = u ? (u.base_url || '') : '';
+  document.getElementById('upApiKey').value = '';
+  document.getElementById('upApiKey').placeholder = u ? '留空保持原 API Key 不变' : 'sk-... 或 AIza...';
+  document.getElementById('upMaxConc').value = u ? (u.max_concurrency || 4) : 4;
+  openModal('modalUpstream');
+}
+async function saveUpstream() {
+  const id = document.getElementById('upId').value.trim();
+  const name = document.getElementById('upName').value.trim();
+  const prefix = document.getElementById('upPrefix').value.trim();
+  const base_url = document.getElementById('upBaseUrl').value.trim();
+  const api_key = document.getElementById('upApiKey').value.trim();
+  const max_concurrency = Math.max(1, Number(document.getElementById('upMaxConc').value || 4));
+  if (!prefix || !base_url) return toast('请填写模型前缀与 Base URL');
+  const payload = { name: name || prefix, prefix, base_url, max_concurrency };
+  if (api_key || !id) payload.api_key = api_key;
+  try {
+    const url = id ? `/__zy/admin/upstreams/${encodeURIComponent(id)}` : '/__zy/admin/upstreams';
+    const r = await api(url, {
+      method: id ? 'PUT' : 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    renderUpstreamsList(r.upstreams || []);
+    closeModal('modalUpstream');
+    toast(id ? '已更新独立上游' : '已添加独立上游');
+  } catch (e) { toast(e.message); }
+}
+async function toggleUpstream(id, enabled) {
+  try {
+    const r = await api(`/__zy/admin/upstreams/${encodeURIComponent(id)}`, {
+      method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ enabled })
+    });
+    renderUpstreamsList(r.upstreams || []);
+  } catch (e) { toast(e.message); }
+}
+async function refreshUpstream(id) {
+  toast('正在拉取该上游模型列表...');
+  try {
+    const r = await api(`/__zy/admin/upstreams/${encodeURIComponent(id)}/refresh`, { method: 'POST' });
+    if (r.upstreams) renderUpstreamsList(r.upstreams);
+    else loadModelsTab();
+    toast(r.ok === false ? ('拉取失败: ' + (r.error || '')) : '已同步上游模型');
+  } catch (e) { toast(e.message); }
+}
+async function deleteUpstream(id) {
+  if (!confirm('确认删除该独立上游？')) return;
+  try {
+    const r = await api(`/__zy/admin/upstreams/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    renderUpstreamsList(r.upstreams || []);
+    toast('已删除');
+  } catch (e) { toast(e.message); }
+}
+
 function editBucket(b) {
   document.getElementById('bkId').value = b.id || '';
   document.getElementById('bkName').value = b.display_name || '';

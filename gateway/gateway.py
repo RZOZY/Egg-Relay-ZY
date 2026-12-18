@@ -3553,6 +3553,12 @@ async def upstream_subpath_proxy(request: Request, subpath: str) -> Response:
     return await _handle_upstream_console(request, subpath)
 
 
+@app.api_route("/assets/{subpath:path}", methods=["GET", "HEAD"])
+async def upstream_vite_assets_fallback(request: Request, subpath: str) -> Response:
+    """Fallback proxy for Vite dynamic chunk/CSS imports emitted with root `/assets/*` base."""
+    return await _handle_upstream_console(request, f"assets/{subpath}")
+
+
 # ------------------------------------------------------------------ Egg-Relay-ZY 公益门户与超级管理路由
 
 

@@ -311,8 +311,8 @@ class ZyStore:
                             (_json_dumps(cur_bmap), now),
                         )
                 default_settings = {
-                    "site_title": "Egg-Relay-ZY 公益发鸡蛋站",
-                    "site_announcement": "欢迎来到公益站！请先通过 Discord 验证目标服务器成员身份领取专属鸡蛋 Key，每日太平洋时间 00:00 自动刷新。",
+                    "site_title": "雲妈小锅饭",
+                    "site_announcement": "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日太平洋时间 00:00 自动刷新。",
                     "discord_client_id": os.getenv("DISCORD_CLIENT_ID", ""),
                     "discord_client_secret": os.getenv("DISCORD_CLIENT_SECRET", ""),
                     "discord_redirect_uri": os.getenv("DISCORD_REDIRECT_URI", ""),
@@ -335,6 +335,14 @@ class ZyStore:
                         "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
                         (k, str(v), now),
                     )
+                conn.execute(
+                    "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'site_title' AND value IN ('Egg-Relay-ZY 公益发鸡蛋站', 'Egg-Relay-ZY 公益站', 'Egg-Relay-ZY')",
+                    ("雲妈小锅饭", now),
+                )
+                conn.execute(
+                    "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'site_announcement' AND value LIKE '欢迎来到公益站！%'",
+                    (default_settings["site_announcement"], now),
+                )
                 conn.commit()
             finally:
                 conn.close()
