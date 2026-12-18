@@ -82,6 +82,7 @@ import quota_store
 import token_store
 from gateway.zy import db as zy_db
 from gateway.zy.buckets import is_model_allowed as zy_is_model_allowed
+from gateway.zy.ui_theme import LOGIN_ZY_HTML
 from urllib.parse import parse_qsl, urlencode
 SEGMENTED_PREFIX = "流式扛截断-"
 
@@ -881,88 +882,7 @@ async def list_models(request: Request) -> Response:
 
 # ------------------------------------------------------------------ 单密码登录页
 
-LOGIN_HTML = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>登录设置页面</title>
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f5f6f8;
-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1a1a1a}
-.card{width:100%;max-width:400px;padding:44px 36px;background:#fff;border-radius:18px;
-box-shadow:0 8px 32px rgba(0,0,0,.07)}
-h1{font-size:26px;font-weight:600;text-align:center;margin-bottom:6px}
-.sub{font-size:13px;color:#909399;text-align:center;margin-bottom:30px}
-.field{position:relative;margin-bottom:16px}
-input{width:100%;height:48px;padding:0 46px 0 16px;font-size:15px;border:1px solid #dcdfe6;
-border-radius:11px;outline:none;transition:border-color .2s,box-shadow .2s;background:#fff}
-input:focus{border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.12)}
-.toggle{position:absolute;right:14px;top:50%;transform:translateY(-50%);border:none;
-background:none;cursor:pointer;font-size:15px;color:#909399;padding:4px}
-button.submit{width:100%;height:48px;font-size:15px;font-weight:500;color:#fff;background:#3b82f6;
-border:none;border-radius:11px;cursor:pointer;transition:background .2s}
-button.submit:hover{background:#2563eb}
-button.submit:disabled{background:#93c5fd;cursor:not-allowed}
-.msg{margin-top:14px;font-size:13px;text-align:center;min-height:18px}
-.msg.err{color:#ef4444}
-.msg.ok{color:#10b981}
-.foot{margin-top:26px;font-size:12px;color:#b0b3b8;text-align:center}
-@media (prefers-color-scheme:dark){
-body{background:#141414;color:#e5e5e5}
-.card{background:#1e1e1e;box-shadow:0 8px 32px rgba(0,0,0,.45)}
-input{background:#262626;border-color:#3a3a3a;color:#e5e5e5}
-.sub,.toggle,.foot{color:#8b8f96}
-}
-</style>
-</head>
-<body>
-<div class="card">
-  <h1>登录控制台</h1>
-  <p class="sub">请输入管理员密码以进入 Egg Relay</p>
-  <form id="f">
-    <div class="field">
-      <input id="pw" type="password" placeholder="请输入您的管理员密码"
-             autocomplete="current-password" autofocus>
-      <button class="toggle" type="button" id="tg" title="显示/隐藏密码">&#128065;</button>
-    </div>
-    <button class="submit" type="submit" id="sb">立即登录</button>
-    <div class="msg" id="msg"></div>
-  </form>
-  <div class="foot">独立中转网关 · 无需 New API</div>
-</div>
-<script>
-var f=document.getElementById('f'),pw=document.getElementById('pw'),
-    sb=document.getElementById('sb'),msg=document.getElementById('msg'),
-    tg=document.getElementById('tg');
-tg.onclick=function(){pw.type=pw.type==='password'?'text':'password';};
-f.onsubmit=async function(e){
-  e.preventDefault();
-  msg.textContent='';msg.className='msg';
-  if(!pw.value){msg.textContent='请输入密码';msg.className='msg err';return;}
-  sb.disabled=true;sb.textContent='登录中...';
-  try{
-    var pm=location.pathname.match(/^\\/portal-([A-Za-z0-9_-]+)/);
-    var r=await fetch('/__gateway/login',{method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({password:pw.value,portal:pm?pm[1]:''})});
-    var j=await r.json().catch(function(){return {};});
-    if(r.ok&&j.success){
-      msg.textContent='登录成功，正在进入...';msg.className='msg ok';
-      location.replace('/admin');
-    }else{
-      msg.textContent=j.message||'密码错误';msg.className='msg err';
-      sb.disabled=false;sb.textContent='立即登录';
-    }
-  }catch(err){
-    msg.textContent='网络错误，请重试';msg.className='msg err';
-    sb.disabled=false;sb.textContent='立即登录';
-  }
-};
-</script>
-</body>
-</html>"""
+LOGIN_HTML = LOGIN_ZY_HTML
 
 
 def _is_literal_ip(host: str) -> bool:

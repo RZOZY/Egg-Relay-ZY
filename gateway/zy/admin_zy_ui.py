@@ -1,221 +1,285 @@
-"""Egg-Relay-ZY Unified Admin Console UI v2.
+"""Egg-Relay-ZY Unified Admin Console UI (GGGateway minimalist pale-teal style + 3-mode theme).
 
 Design principles:
 - Strict 2-zone sidebar separation:
-  1) 日常管理（傻瓜向导式操作区：Google账号池 / 群友与分Key / 模型与订阅规则 / 500G出口）
-  2) 监控与运维（纯数据流隔离区：VPS与号池双维度热力矩阵 / 隐私日志 / 站点配置 / 迁机与日志）
-- All verbose explanations are collapsed into interactive `?` hover/click tooltips (`.tip`).
-- Native in-page modals replace browser `prompt()` dialogs.
+  1) 日常管理（Google 账号池 / 群友与分 Key / 模型与订阅表 / 500G 出口代理）
+  2) 监控与运维（VPS 与号池监控 / 隐私调用日志 / 站点与 Discord / 迁机与服务日志）
+- Clean monochrome SVG line icons, 6px tonal badges, tabular numerals, and pale-teal surfaces.
+- Strictly 3 theme modes (`浅色` / `深色` / `跟随系统`) shared via `ui_theme.py`.
+- All verbose explanations collapsed into viewport-clamped `?` tooltips (`#zyTipBox`).
 """
 
 from __future__ import annotations
 
-ADMIN_ZY_HTML = r"""<!doctype html>
+from .ui_theme import (
+    THEME_BOOT_SCRIPT,
+    THEME_SHARED_CSS,
+    THEME_SWITCHER_HTML,
+    THEME_WIDGET_JS,
+)
+
+ADMIN_ZY_HTML = (
+    r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Egg-Relay-ZY 控制台</title>
+__THEME_BOOT_SCRIPT__
 <style>
-  :root {
-    --bg: #0b1120; --side: #0f172a; --card: #162033; --card2: #111a2c;
-    --border: rgba(148,163,184,0.16); --text: #f1f5f9; --muted: #94a3b8;
-    --accent: #f59e0b; --blue: #38bdf8; --green: #22c55e; --red: #ef4444; --purple: #a78bfa;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: var(--bg); color: var(--text); display: flex; min-height: 100vh; font-size: 14px;
-  }
-  /* Sidebar */
+__THEME_SHARED_CSS__
+
+  body { display: flex; min-height: 100vh; font-size: 14px; }
+
+  /* Sidebar Rail (GGGateway minimalist navigation) */
   nav.sidebar {
-    width: 236px; flex-shrink: 0; background: var(--side); border-right: 1px solid var(--border);
-    padding: 18px 12px; display: flex; flex-direction: column; gap: 4px;
+    width: 244px; flex-shrink: 0; background: var(--side); border-right: 1px solid var(--border);
+    padding: 16px 12px; display: flex; flex-direction: column; gap: 3px;
+    position: sticky; top: 0; height: 100vh; overflow-y: auto;
   }
-  .logo {
-    font-size: 1.05rem; font-weight: 700; padding: 6px 10px 14px;
-    border-bottom: 1px solid var(--border); margin-bottom: 8px;
-    display: flex; align-items: center; gap: 8px;
+  .logo-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 4px 8px 14px; border-bottom: 1px solid var(--border); margin-bottom: 6px;
   }
+  .logo-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .logo-text { font-size: 0.98rem; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
   .nav-group {
-    font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
-    color: #64748b; padding: 10px 10px 4px;
+    font-size: 0.72rem; font-weight: 600; letter-spacing: 0.04em;
+    color: var(--muted); padding: 11px 10px 4px;
   }
   .nav-btn {
-    text-align: left; background: transparent; border: 1px solid transparent; color: var(--muted);
-    padding: 9px 12px; border-radius: 9px; cursor: pointer; font-size: 0.9rem; font-weight: 500;
-    display: flex; align-items: center; gap: 8px; transition: all .14s; text-decoration: none;
+    appearance: none; width: 100%; text-align: left;
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    padding: 8.5px 11px; border-radius: 10px; cursor: pointer;
+    font-size: 0.87rem; font-weight: 500;
+    display: flex; align-items: center; gap: 9px;
+    transition: background .14s ease, color .14s ease, border-color .14s ease;
+    text-decoration: none;
   }
-  .nav-btn:hover { background: rgba(148,163,184,0.08); color: var(--text); }
-  .nav-btn.active { background: rgba(245,158,11,0.14); color: #fcd34d; border-color: rgba(245,158,11,0.3); }
+  .nav-btn svg {
+    width: 16px; height: 16px; stroke: currentColor; fill: none;
+    stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0;
+  }
+  .nav-btn:hover { background: var(--surface-high); color: var(--text); }
+  .nav-btn.active {
+    background: var(--primary-soft); color: var(--primary-ink);
+    border-color: var(--primary-border); font-weight: 600;
+  }
+  .side-foot {
+    margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .side-foot .theme-seg { width: 100%; justify-content: space-between; }
+  .side-foot .theme-seg button { flex: 1; justify-content: center; padding: 6px 4px; }
 
-  /* Main */
-  main { flex: 1; padding: 24px 28px; overflow-x: auto; max-width: 1460px; }
+  /* Main Content Area */
+  main { flex: 1; min-width: 0; padding: 24px 28px 48px; max-width: 1440px; }
+  .mobile-top { display: none; }
   .panel { display: none; }
   .panel.active { display: block; }
+
   .page-head {
     display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
-    gap: 12px; margin-bottom: 18px;
+    gap: 12px; margin-bottom: 16px;
   }
-  .page-head h2 { margin: 0; font-size: 1.2rem; display: flex; align-items: center; gap: 8px; }
-  .card {
-    background: var(--card); border: 1px solid var(--border); border-radius: 13px;
-    padding: 18px 20px; margin-bottom: 16px;
+  .page-head h2 {
+    margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.01em;
+    display: flex; align-items: center; gap: 8px;
   }
   .card h3 {
-    margin: 0 0 14px; font-size: 0.98rem; font-weight: 600;
+    margin: 0 0 13px; font-size: 0.94rem; font-weight: 600;
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   }
   .h-title { display: inline-flex; align-items: center; gap: 6px; }
-  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin-bottom: 14px; }
-  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
-  .kpi { background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
-  .kpi .lbl { color: var(--muted); font-size: 0.8rem; display: flex; align-items: center; gap: 5px; }
-  .kpi .val { font-size: 1.3rem; font-weight: 700; margin-top: 4px; }
-  .muted { color: var(--muted); font-size: 0.84rem; }
 
-  /* Interactive ? Tooltip (rendered via fixed body portal #zyTipBox — never clipped by viewport or overflow) */
-  .tip {
-    position: relative; display: inline-flex; align-items: center; justify-content: center;
-    width: 17px; height: 17px; border-radius: 50%; font-size: 11px; font-weight: 700;
-    color: var(--muted); border: 1px solid rgba(148,163,184,0.38); background: rgba(148,163,184,0.08);
-    cursor: help; flex-shrink: 0; user-select: none;
+  /* Grids & Recessed KPI Tiles */
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 11px; margin-bottom: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 11px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 13px; }
+  .kpi {
+    background: var(--surface-low); border: 1px solid var(--border);
+    border-radius: 12px; padding: 12px 14px;
   }
-  .tip:hover, .tip:focus { color: #fcd34d; border-color: var(--accent); outline: none; }
-  #zyTipBox {
-    position: fixed; left: -9999px; top: -9999px; width: max-content; max-width: 310px;
-    padding: 9px 12px; border-radius: 9px; font-size: 12.5px; font-weight: 400; line-height: 1.55;
-    color: #f8fafc; background: #020617; border: 1px solid rgba(245,158,11,0.48);
-    box-shadow: 0 12px 30px rgba(0,0,0,0.62); pointer-events: none;
-    opacity: 0; visibility: hidden; transition: opacity .12s ease; z-index: 9999; white-space: normal;
-  }
-  #zyTipBox.show { opacity: 1; visibility: visible; }
+  .kpi.surface { background: var(--surface); box-shadow: var(--shadow-card); }
+  .kpi .lbl { color: var(--muted); font-size: 0.78rem; font-weight: 500; display: flex; align-items: center; gap: 5px; }
+  .kpi .val { font-size: 1.24rem; font-weight: 700; margin-top: 5px; font-variant-numeric: tabular-nums; }
 
-  /* Buttons & Inputs */
-  .btn {
-    border: none; border-radius: 8px; padding: 8px 14px; cursor: pointer; font-weight: 600; font-size: 0.85rem;
-    color: #fff; background: #2563eb; display: inline-flex; align-items: center; gap: 6px; text-decoration: none;
-    transition: opacity .12s;
+  label.fld {
+    display: flex; align-items: center; gap: 5px;
+    font-size: 0.8rem; font-weight: 500; color: var(--muted); margin-bottom: 5px;
   }
-  .btn:hover { opacity: 0.9; }
-  .btn-amber { background: linear-gradient(135deg, #f59e0b, #d97706); }
-  .btn-ghost { background: rgba(148,163,184,0.12); color: var(--text); border: 1px solid var(--border); }
-  .btn-red { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.38); }
-  .btn-green { background: rgba(34,197,94,0.18); color: #86efac; border: 1px solid rgba(34,197,94,0.38); }
-  .btn-sm { padding: 4px 10px; font-size: 0.78rem; border-radius: 7px; }
-  input, select, textarea {
-    background: #0b1120; border: 1px solid var(--border); color: var(--text);
-    border-radius: 8px; padding: 8px 10px; font-size: 0.86rem; width: 100%;
-  }
-  label.fld { display: flex; align-items: center; gap: 5px; font-size: 0.82rem; color: var(--muted); margin-bottom: 5px; }
-
-  /* Tables & Badges */
-  table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
-  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-  th { color: var(--muted); font-weight: 600; white-space: nowrap; }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.74rem; font-weight: 600; white-space: nowrap; }
-  .b-ok { background: rgba(34,197,94,0.16); color: #86efac; }
-  .b-warn { background: rgba(245,158,11,0.16); color: #fcd34d; }
-  .b-err { background: rgba(239,68,68,0.16); color: #fca5a5; }
-  .b-info { background: rgba(56,189,248,0.16); color: #7dd3fc; }
-  .b-ultra { background: rgba(167,139,250,0.2); color: #ddd6fe; }
-  .b-dim { background: rgba(148,163,184,0.1); color: #64748b; }
   .row-flex { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .tok-sub { display: block; font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
+  .tok-sub { display: block; font-size: 0.72rem; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
 
-  /* Action Hero Tiles */
-  .hero-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  /* GGGateway FunctionChoices Action Tiles */
+  .hero-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; margin-bottom: 14px; }
   .hero-tile {
-    background: var(--card2); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 15px; padding: 16px 18px;
+    box-shadow: var(--shadow-card);
     display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
   }
-  .hero-tile strong { font-size: 0.96rem; display: flex; align-items: center; gap: 6px; }
+  .hero-tile.recommended {
+    background: linear-gradient(180deg, var(--primary-soft), var(--surface) 78%);
+    border-color: var(--primary-border);
+  }
+  .hero-tile strong { font-size: 0.93rem; font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
-  /* Modal */
+  /* Clean Hairline Tables */
+  table { width: 100%; border-collapse: collapse; font-size: 0.83rem; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: var(--surface-low); }
+  th { color: var(--muted); font-weight: 600; font-size: 0.77rem; white-space: nowrap; }
+
+  /* Modals */
   .modal-bg {
-    position: fixed; inset: 0; background: rgba(2,6,23,0.72); display: none;
-    align-items: center; justify-content: center; padding: 16px; z-index: 300;
+    position: fixed; inset: 0; background: var(--backdrop); backdrop-filter: blur(3px);
+    display: none; align-items: center; justify-content: center; padding: 16px; z-index: 300;
   }
   .modal-bg.open { display: flex; }
   .modal {
-    width: 100%; max-width: 560px; background: var(--card); border: 1px solid var(--border);
-    border-radius: 14px; padding: 20px 22px; box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+    width: 100%; max-width: 560px; background: var(--surface); border: 1px solid var(--border-strong);
+    border-radius: 16px; padding: 20px 22px; box-shadow: var(--shadow-pop);
   }
-  .modal h3 { margin: 0 0 14px; display: flex; justify-content: space-between; align-items: center; }
+  .modal h3 { margin: 0 0 14px; font-size: 1rem; display: flex; justify-content: space-between; align-items: center; }
 
   pre.logbox {
-    background: #050914; border: 1px solid var(--border); border-radius: 10px; padding: 12px;
-    max-height: 380px; overflow: auto; font-size: 0.78rem; color: #cbd5e1; white-space: pre-wrap;
+    background: var(--surface-low); border: 1px solid var(--border); border-radius: 12px; padding: 13px;
+    max-height: 390px; overflow: auto; font-size: 0.78rem; line-height: 1.55;
+    color: var(--text); white-space: pre-wrap; margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
-  .toast {
-    position: fixed; right: 20px; bottom: 20px; background: #1e293b; border: 1px solid var(--accent);
-    padding: 10px 16px; border-radius: 10px; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 400;
-  }
-  .toast.show { opacity: 1; }
-  @media (max-width: 860px) {
+
+  @media (max-width: 880px) {
     body { flex-direction: column; }
-    nav.sidebar { width: 100%; flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border); }
-    .logo, .nav-group { display: none; }
+    .mobile-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 10px 14px; background: var(--side); border-bottom: 1px solid var(--border);
+    }
+    nav.sidebar {
+      width: 100%; height: auto; position: static; flex-direction: row; overflow-x: auto;
+      padding: 8px 12px; border-right: none; border-bottom: 1px solid var(--border); gap: 6px;
+    }
+    .logo-bar, .nav-group, .side-foot { display: none; }
+    .nav-btn { width: auto; white-space: nowrap; padding: 7px 11px; }
+    main { padding: 16px 14px 40px; }
   }
 </style>
 </head>
 <body>
-<nav class="sidebar">
-  <div class="logo">🥚 Egg-Relay-ZY</div>
+<div class="mobile-top">
+  <div class="logo-left">
+    <span class="brand-mark">ER</span>
+    <span class="logo-text">Egg-Relay-ZY</span>
+  </div>
+  __THEME_SWITCHER_HTML__
+</div>
+
+<nav class="sidebar" aria-label="主导航">
+  <div class="logo-bar">
+    <div class="logo-left">
+      <span class="brand-mark">ER</span>
+      <div>
+        <div class="logo-text">Egg-Relay-ZY</div>
+        <div class="muted" style="font-size:0.72rem;">管理控制台</div>
+      </div>
+    </div>
+  </div>
 
   <div class="nav-group">日常管理</div>
-  <button class="nav-btn active" onclick="showTab('accounts', this)">🤖 Google 账号池</button>
-  <button class="nav-btn" onclick="showTab('keys', this)">🔑 群友与分 Key</button>
-  <button class="nav-btn" onclick="showTab('models', this)">🎛️ 模型与订阅表</button>
-  <button class="nav-btn" onclick="showTab('mihomo', this)">🌐 500G 出口代理</button>
+  <button class="nav-btn active" onclick="showTab('accounts', this)">
+    <svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+    <span>Google 账号池</span>
+  </button>
+  <button class="nav-btn" onclick="showTab('keys', this)">
+    <svg viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+    <span>群友与分 Key</span>
+  </button>
+  <button class="nav-btn" onclick="showTab('models', this)">
+    <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M20 9h2M20 14h2M2 9h2M2 14h2"/></svg>
+    <span>模型与订阅表</span>
+  </button>
+  <button class="nav-btn" onclick="showTab('mihomo', this)">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+    <span>500G 出口代理</span>
+  </button>
 
   <div class="nav-group">监控与运维</div>
-  <button class="nav-btn" onclick="showTab('monitor', this)">📊 VPS 与号池监控</button>
-  <button class="nav-btn" onclick="showTab('logs', this)">📜 隐私调用日志</button>
-  <button class="nav-btn" onclick="showTab('settings', this)">⚙️ 站点与 Discord</button>
-  <button class="nav-btn" onclick="showTab('ops', this)">🧳 迁机与服务日志</button>
+  <button class="nav-btn" onclick="showTab('monitor', this)">
+    <svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+    <span>VPS 与号池监控</span>
+  </button>
+  <button class="nav-btn" onclick="showTab('logs', this)">
+    <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg>
+    <span>隐私调用日志</span>
+  </button>
+  <button class="nav-btn" onclick="showTab('settings', this)">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    <span>站点与 Discord</span>
+  </button>
+  <button class="nav-btn" onclick="showTab('ops', this)">
+    <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+    <span>迁机与服务日志</span>
+  </button>
 
-  <div style="margin-top:auto; padding-top:12px; border-top:1px solid var(--border); display:flex; flex-direction:column; gap:4px;">
-    <a class="nav-btn" href="/portal" target="_blank">🔗 打开群友门户</a>
-    <a class="nav-btn" href="/upstream/#/accounts" target="_blank">🧭 上游原版高级页</a>
-    <button class="nav-btn" onclick="logoutAdmin()">🚪 退出登录</button>
+  <div class="side-foot">
+    __THEME_SWITCHER_HTML__
+    <a class="nav-btn" href="/portal" target="_blank">
+      <svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+      <span>打开群友门户</span>
+    </a>
+    <a class="nav-btn" href="/upstream/#/accounts" target="_blank">
+      <svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+      <span>上游原版高级页</span>
+    </a>
+    <button class="nav-btn" onclick="logoutAdmin()">
+      <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+      <span>退出登录</span>
+    </button>
   </div>
 </nav>
 
 <main>
-  <!-- ==================== 1. GOOGLE 账号池（傻瓜操作向导） ==================== -->
+  <!-- ==================== 1. GOOGLE 账号池 ==================== -->
   <section id="tab-accounts" class="panel active">
     <div class="page-head">
       <h2>
-        🤖 Google 账号池
-        <span class="tip" tabindex="0" data-tip="最推荐「本地官登一键抓号」：在你自己电脑上弹开正版 Chrome/Edge 官方 AI Studio 登录页，0 延迟、原生支持 YubiKey/Passkey、零异地登录风控；登完自动提取全部 HttpOnly Cookie 加密推送到 Altare 并自动识别 Pro/Ultra 档位！">?</span>
+        Google 账号池
+        <span class="tip" tabindex="0" data-tip="推荐使用「本地官登一键抓号」：在你本机正版 Chrome/Edge 打开官方 AI Studio 登录，0 延迟、原生支持 YubiKey/Passkey、零异地风控；登完自动提取全部 HttpOnly Cookie 加密同步入库并识别 Pro/Ultra 档位。">?</span>
       </h2>
       <div class="row-flex">
-        <a class="btn btn-amber" href="/__zy/admin/accounts/local-login-bat" onclick="toast('已生成 10 分钟一次性安全登录脚本，双击运行即可！')">💻 本地官登一键抓号 (.bat)</a>
-        <button class="btn btn-ghost" onclick="openModal('modalImportAcc')">📋 粘贴 Cookie</button>
+        <a class="btn btn-primary" href="/__zy/admin/accounts/local-login-bat" onclick="toast('已生成 10 分钟一次性安全登录脚本，双击运行即可')">本地官登一键抓号 (.bat)</a>
+        <button class="btn btn-ghost" onclick="openModal('modalImportAcc')">粘贴 Cookie</button>
         <button class="btn btn-ghost" onclick="loadAccountsTab()">刷新</button>
       </div>
     </div>
 
     <div class="hero-actions">
-      <div class="hero-tile" style="border-color: rgba(245,158,11,0.42);">
-        <strong>
-          💻 方式一：本地官方 AI Studio 登录自动抓号（强烈推荐）
-          <span class="tip" tabindex="0" data-tip="在你本机正版 Chrome/Edge 中直接登录 Google AI Studio（支持 YubiKey/Passkey/无异地风控/0延迟），无需装插件、无需 F12 抠 Cookie。脚本内置 10 分钟一次性安全令牌，登完自动推送至 VPS 入库。">?</span>
-        </strong>
+      <div class="hero-tile recommended">
+        <div>
+          <strong>
+            <span>方式一：本地官方 AI Studio 登录自动抓号</span>
+            <span class="badge b-primary">推荐</span>
+            <span class="tip" tabindex="0" data-tip="使用本机正版 Chrome/Edge 直连 Google AI Studio（支持 YubiKey/Passkey，无异地风控），无需装插件或手抠 F12。脚本内置 10 分钟一次性安全令牌，登完自动同步回 VPS。">?</span>
+          </strong>
+          <div class="muted" style="margin-top:4px;">原生支持 YubiKey / Passkey · 登完电脑关机照常 24h 托管</div>
+        </div>
         <div class="row-flex">
-          <a class="btn btn-amber btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="toast('下载完成，双击 egg-relay-local-login.bat 登录即可！')">⬇️ 一键下载本地官登器 (.bat)</a>
+          <a class="btn btn-primary btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="toast('下载完成，双击 egg-relay-local-login.bat 登录即可')">下载本地官登器 (.bat)</a>
           <button class="btn btn-ghost btn-sm" onclick="openModal('modalLocalGuide')">使用说明</button>
         </div>
       </div>
+
       <div class="hero-tile">
-        <strong>
-          🧩 备用方式：插件 / 粘贴 Cookie / 远程应急
-          <span class="tip" tabindex="0" data-tip="平时用方式一最稳最快。若在无电脑的手机上应急，可点「远程登录」；或使用浏览器插件/手动粘贴 Cookie JSON。">?</span>
-        </strong>
+        <div>
+          <strong>
+            <span>备用方式：浏览器插件 / 粘贴 Cookie / 远程应急</span>
+            <span class="tip" tabindex="0" data-tip="日常优先使用方式一。若在手机端应急维护可使用「远程登录」，或通过浏览器扩展与粘贴 Cookie JSON 导入。">?</span>
+          </strong>
+          <div class="muted" style="margin-top:4px;">适用于多环境批量导入或无桌面端应急维护</div>
+        </div>
         <div class="row-flex">
-          <a class="btn btn-ghost btn-sm" href="/__zy/admin/extension/download">⬇️ 浏览器插件</a>
+          <a class="btn btn-tonal btn-sm" href="/__zy/admin/extension/download">下载浏览器插件</a>
           <button class="btn btn-ghost btn-sm" onclick="openModal('modalImportAcc')">粘贴 Cookie</button>
           <button class="btn btn-ghost btn-sm" onclick="openWebLogin(true)">远程应急登录</button>
         </div>
@@ -224,8 +288,8 @@ ADMIN_ZY_HTML = r"""<!doctype html>
 
     <div class="card">
       <h3>
-        <span class="h-title">已入库 Google 账号 <span class="tip" tabindex="0" data-tip="支持混合放入 Pro 与 Ultra 账号。系统默认按 quota_balanced 策略对每个模型按剩余比例均衡消耗，单模型 429 仅冷却该模型。">?</span></span>
-        <span class="muted" id="accCountLabel"></span>
+        <span class="h-title">已入库账号 <span class="tip" tabindex="0" data-tip="支持混合放入 Pro 与 Ultra 账号。默认按 quota_balanced 策略对每个模型按剩余比例均衡调度，单模型 429 仅冷却该模型。">?</span></span>
+        <span class="muted tnum" id="accCountLabel"></span>
       </h3>
       <div style="overflow-x:auto;"><table id="accountsTable"></table></div>
     </div>
@@ -235,62 +299,62 @@ ADMIN_ZY_HTML = r"""<!doctype html>
   <section id="tab-keys" class="panel">
     <div class="page-head">
       <h2>
-        🔑 群友与分 Key
-        <span class="tip" tabindex="0" data-tip="仅 HTTP 200 成功响应扣 1 次，失败或取消不扣次；并发受事务锁保护绝不超发。所有群友默认开启隐私隔离（不落盘聊天内容）。">?</span>
+        群友与分 Key
+        <span class="tip" tabindex="0" data-tip="仅 HTTP 200 成功响应扣 1 次，失败或中断不扣次；并发受事务锁保护不超发。群友默认开启隐私隔离（不落盘聊天内容）。">?</span>
       </h2>
       <div class="row-flex">
-        <button class="btn btn-amber" onclick="openModal('modalNewKey')">➕ 签发手工 Key</button>
+        <button class="btn btn-primary" onclick="openModal('modalNewKey')">签发手工 Key</button>
         <button class="btn btn-ghost" onclick="loadKeysTab()">刷新</button>
       </div>
     </div>
 
     <div class="card">
       <h3>
-        <span class="h-title">👥 Discord 社区领蛋成员 <span class="tip" tabindex="0" data-tip="1 个 Discord 账号对应 1 份每日额度账本；群友自助重置 Key 后旧 Key 立即作废，今日已用次数保留。">?</span></span>
+        <span class="h-title">Discord 社区成员 <span class="tip" tabindex="0" data-tip="1 个 Discord 账号绑定 1 份每日额度账本；群友自助重置 Key 后旧 Key 立即失效，今日已用次数保留。">?</span></span>
       </h3>
       <div style="overflow-x:auto;"><table id="dcUsersTable"></table></div>
     </div>
 
     <div class="card">
       <h3>
-        <span class="h-title">🗝️ 全站 API Key 列表 <span class="tip" tabindex="0" data-tip="可独立启停、开关隐私正文留存或删除任意 Key。">?</span></span>
+        <span class="h-title">全站 API Key 列表 <span class="tip" tabindex="0" data-tip="可独立启停、切换隐私正文留存或删除任意 Key。">?</span></span>
       </h3>
       <div style="overflow-x:auto;"><table id="allKeysTable"></table></div>
     </div>
   </section>
 
-  <!-- ==================== 3. 模型与订阅规则表（先看参考表，再调下方配额） ==================== -->
+  <!-- ==================== 3. 模型与订阅规则表 ==================== -->
   <section id="tab-models" class="panel">
     <div class="page-head">
       <h2>
-        🎛️ 模型配额与订阅规则
-        <span class="tip" tabindex="0" data-tip="先看上方 Google AI Studio 实时同步的模型权限、次数与 Token 上限参考表，再在下方按需调整群友每日公益默认配额（太平洋时间 00:00 自动刷新）。">?</span>
+        模型配额与订阅规则
+        <span class="tip" tabindex="0" data-tip="先对照上方 Google AI Studio 实时同步的模型权限、次数与 Token 上限参考表，再在下方调整群友每日公益默认配额（太平洋时间 00:00 自动重置）。">?</span>
       </h2>
-      <button class="btn btn-ghost" onclick="loadModelsTab()">🔄 同步实时模型</button>
+      <button class="btn btn-tonal" onclick="loadModelsTab()">同步实时模型</button>
     </div>
 
     <div class="card">
       <h3>
-        <span class="h-title">📋 Google AI Studio 实时模型与订阅档位参考表 <span class="tip" tabindex="0" data-tip="自动对齐已登录账号从 Google AI Studio ListModels 拉取的真实在线模型（已剔除下线的 4A/Argon），展示各档位每日次数与 Token 上限。">?</span></span>
-        <span class="muted" id="liveModelCountBadge"></span>
+        <span class="h-title">Google AI Studio 实时模型与订阅档位参考表 <span class="tip" tabindex="0" data-tip="自动对齐已入库账号从 Google AI Studio ListModels 拉取的真实在线模型（已剔除下线的 4A/Argon），展示各档位每日次数与 Token 上限。">?</span></span>
+        <span class="badge b-primary" id="liveModelCountBadge">正在同步...</span>
       </h3>
       <div style="overflow-x:auto;"><table id="tierRefTable"></table></div>
     </div>
 
     <div class="card">
       <h3>
-        <span class="h-title">🥚 公益站每日默认配额桶（对照上方参考表调整） <span class="tip" tabindex="0" data-tip="默认 4C / 4N / 4H / 3.1-Pro 各 25 次，Flash / Flash-Lite / Gemma 各 50 次，Nano Banana 生图 10 次。点「改额度」即时生效。">?</span></span>
-        <button class="btn btn-amber btn-sm" onclick="openModal('modalBucket')">➕ 新增/编辑模型桶</button>
+        <span class="h-title">公益站每日默认配额桶 <span class="tip" tabindex="0" data-tip="默认 4C / 4N / 4H / 3.1-Pro 各 25 次，Flash / Flash-Lite / Gemma 各 50 次，Nano Banana 生图 10 次。修改后即时生效。">?</span></span>
+        <button class="btn btn-tonal btn-sm" onclick="openModal('modalBucket')">新增 / 编辑模型桶</button>
       </h3>
-      <div class="grid-4" id="bucketsGrid"></div>
+      <div class="grid-4" id="bucketsGrid" style="margin-bottom:0;"></div>
     </div>
 
     <div class="card">
       <h3>
-        <span class="h-title">💳 外部 API / 赠金上游接口（预留） <span class="tip" tabindex="0" data-tip="以后若拿到 Google Cloud 赠金、Gemini API Key 或第三方 OpenAI 兼容额度，可直接接入独立上游池与账号池统一对外分发。">?</span></span>
+        <span class="h-title">外部 API / 赠金上游接口（预留） <span class="tip" tabindex="0" data-tip="后续接入 Google Cloud 赠金、官方 Gemini API Key 或第三方 OpenAI 兼容额度时，可与个人账号池统一对外分发。">?</span></span>
         <a class="btn btn-ghost btn-sm" href="/upstream/#/upstreams" target="_blank">打开独立上游管理 ↗</a>
       </h3>
-      <div class="muted">当前使用个人 Pro / Ultra 账号池供电；独立 API / 赠金上游接口已就绪，需要时点击右侧即可接入。</div>
+      <div class="muted">当前由个人 Pro / Ultra 账号池供电；独立 API / 赠金上游接口已预留就绪，随时可接入。</div>
     </div>
   </section>
 
@@ -298,8 +362,8 @@ ADMIN_ZY_HTML = r"""<!doctype html>
   <section id="tab-mihomo" class="panel">
     <div class="page-head">
       <h2>
-        🌐 500G 出口代理（Mihomo）
-        <span class="tip" tabindex="0" data-tip="严格绑定 127.0.0.1 且 allow-lan: false，对外零开放，100% 遵守 Altare 禁止公开代理条款；仅服务本机 aistudio-api 访问 Google 防风控。">?</span>
+        500G 出口代理（Mihomo）
+        <span class="tip" tabindex="0" data-tip="严格绑定 127.0.0.1 且 allow-lan: false，对外零开放，遵守 Altare 禁止公开代理条款；仅服务本机 aistudio-api 访问 Google。">?</span>
       </h2>
       <button class="btn btn-ghost" onclick="loadMihomoTab()">刷新</button>
     </div>
@@ -307,11 +371,11 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     <div class="card">
       <h3>导入 Clash YAML 订阅</h3>
       <div class="row-flex">
-        <input id="mihomoSubUrl" placeholder="粘贴 500G 机场 Clash / Mihomo YAML 订阅链接..." style="flex:1;" />
-        <button class="btn btn-amber" onclick="importMihomoSub()">拉取并热重载</button>
-        <button class="btn btn-ghost" onclick="testMihomoDelays()">⚡ 测 Google 延迟</button>
+        <input id="mihomoSubUrl" placeholder="粘贴 500G 订阅 Clash / Mihomo YAML 链接..." style="flex:1;" />
+        <button class="btn btn-primary" onclick="importMihomoSub()">拉取并热重载</button>
+        <button class="btn btn-tonal" onclick="testMihomoDelays()">测 Google 延迟</button>
       </div>
-      <div class="muted" id="mihomoStatusLine" style="margin-top:10px;"></div>
+      <div class="muted tnum" id="mihomoStatusLine" style="margin-top:10px;"></div>
     </div>
 
     <div class="card">
@@ -324,8 +388,8 @@ ADMIN_ZY_HTML = r"""<!doctype html>
   <section id="tab-monitor" class="panel">
     <div class="page-head">
       <h2>
-        📊 VPS 与号池监控大屏
-        <span class="tip" tabindex="0" data-tip="纯监控视图：实时查看 VPS 硬件负载、四大核心进程健康，以及所有账号在全系列 Google 模型上的次数 + Token 双维度均衡消耗。">?</span>
+        VPS 与号池监控
+        <span class="tip" tabindex="0" data-tip="纯监控视图：实时展示 VPS 硬件资源、四大核心进程在线状态，以及全部账号在全系列 Google 模型上的次数与 Token 双维度均衡矩阵。">?</span>
       </h2>
       <button class="btn btn-ghost" onclick="loadMonitorTab()">刷新数据</button>
     </div>
@@ -333,15 +397,15 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     <div class="grid-4" id="vpsKpis"></div>
 
     <div class="card">
-      <h3>🩺 组件运行状态</h3>
-      <div class="grid-4" id="svcHealth"></div>
+      <h3>组件运行状态</h3>
+      <div class="grid-4" id="svcHealth" style="margin-bottom:0;"></div>
     </div>
 
     <div class="card">
       <h3>
         <span class="h-title">
-          ⚖️ 账号 × 全系列模型 双维度均衡矩阵
-          <span class="tip" tabindex="0" data-tip="每格同时显示「已用/上限次数」与「已用/上限 Token」。标灰「仅 Ultra / 需 Pro+」表示该账号订阅等级不支持此模型，不会误派请求。">?</span>
+          账号 × 全系列模型 双维度均衡矩阵
+          <span class="tip" tabindex="0" data-tip="每格同时显示「已用/上限次数」与「已用/上限 Token」。标灰「仅 Ultra / 仅 Pro」代表该账号订阅档位不支持此模型，自动跳过不误派。">?</span>
         </span>
         <div class="row-flex">
           <select id="rotatorStrategySel" style="width:auto;">
@@ -350,7 +414,7 @@ ADMIN_ZY_HTML = r"""<!doctype html>
             <option value="least_used">最少使用 least_used</option>
             <option value="sticky">粘性优先 sticky</option>
           </select>
-          <button class="btn btn-amber btn-sm" onclick="saveStrategy()">切换策略</button>
+          <button class="btn btn-tonal btn-sm" onclick="saveStrategy()">切换策略</button>
         </div>
       </h3>
       <div style="overflow-x:auto;"><table id="matrixTable"></table></div>
@@ -361,12 +425,12 @@ ADMIN_ZY_HTML = r"""<!doctype html>
   <section id="tab-logs" class="panel">
     <div class="page-head">
       <h2>
-        📜 隐私调用日志
-        <span class="tip" tabindex="0" data-tip="默认仅记录时间、Key、协议、模型、状态码、耗时与 Token，绝不落盘群友聊天正文。">?</span>
+        隐私调用日志
+        <span class="tip" tabindex="0" data-tip="默认仅记录时间、Key、协议、模型、状态码、耗时与 Token 统计，不落盘群友对话正文。">?</span>
       </h2>
       <div class="row-flex">
-        <input id="logSearch" placeholder="按 Key / 模型 / 报错搜索..." style="width:220px;" />
-        <button class="btn btn-ghost" onclick="loadLogsTab()">搜索</button>
+        <input id="logSearch" placeholder="按 Key / 模型 / 状态搜索..." style="width:230px;" onkeydown="if(event.key==='Enter')loadLogsTab()" />
+        <button class="btn btn-tonal" onclick="loadLogsTab()">搜索</button>
       </div>
     </div>
     <div class="card">
@@ -377,8 +441,8 @@ ADMIN_ZY_HTML = r"""<!doctype html>
   <!-- ==================== 7. 站点与 DISCORD 配置 ==================== -->
   <section id="tab-settings" class="panel">
     <div class="page-head">
-      <h2>⚙️ 站点与 Discord 配置</h2>
-      <button class="btn btn-amber" onclick="saveSettings()">保存全部设置</button>
+      <h2>站点与 Discord 配置</h2>
+      <button class="btn btn-primary" onclick="saveSettings()">保存全部设置</button>
     </div>
     <div class="card">
       <div class="grid-2">
@@ -395,11 +459,11 @@ ADMIN_ZY_HTML = r"""<!doctype html>
           <input id="set_discord_client_id" />
         </div>
         <div>
-          <label class="fld">Discord Client Secret <span class="tip" tabindex="0" data-tip="出于安全不会明文回显，留空表示保持当前已保存的 Secret。">?</span></label>
+          <label class="fld">Discord Client Secret <span class="tip" tabindex="0" data-tip="出于安全不回显明文，留空代表保持已保存的 Secret 不变。">?</span></label>
           <input id="set_discord_client_secret" type="password" placeholder="留空不修改" />
         </div>
         <div>
-          <label class="fld">目标服务器 Guild ID <span class="tip" tabindex="0" data-tip="如类脑服务器 ID；多个服务器用英文逗号分隔。开启 Discord 开发者模式右键服务器图标即可复制 ID。">?</span></label>
+          <label class="fld">目标服务器 Guild ID <span class="tip" tabindex="0" data-tip="如类脑服务器 ID；多个服务器以英文逗号分隔。开启 Discord 开发者模式右键服务器图标可复制 ID。">?</span></label>
           <input id="set_discord_allowed_guild_ids" />
         </div>
         <div>
@@ -407,7 +471,7 @@ ADMIN_ZY_HTML = r"""<!doctype html>
           <input id="set_discord_guild_name" />
         </div>
         <div>
-          <label class="fld">Discord Redirect URI <span class="tip" tabindex="0" data-tip="留空自动拼为 当前域名/auth/discord/callback，需与 Discord 后台 Redirects 完全一致。">?</span></label>
+          <label class="fld">Discord Redirect URI <span class="tip" tabindex="0" data-tip="留空自动拼为 当前域名/auth/discord/callback，需与 Discord 后台 Redirects 一致。">?</span></label>
           <input id="set_discord_redirect_uri" />
         </div>
         <div>
@@ -415,14 +479,14 @@ ADMIN_ZY_HTML = r"""<!doctype html>
           <input id="set_discord_guild_invite_url" />
         </div>
         <div>
-          <label class="fld">Discord 核验模式 <span class="tip" tabindex="0" data-tip="默认纯 OAuth2 成员核验（零 Bot 权限）；已预留 Bot Role 分档扩展接口。">?</span></label>
+          <label class="fld">Discord 核验模式 <span class="tip" tabindex="0" data-tip="默认纯 OAuth2 成员核验（零 Bot 权限）；已预留 Bot Role 身份组分档扩展接口。">?</span></label>
           <select id="set_discord_auth_mode">
             <option value="oauth_guild">纯 OAuth2 服务器成员核验（推荐）</option>
             <option value="bot_role">Bot 身份组分档（预留）</option>
           </select>
         </div>
         <div>
-          <label class="fld">全局隐私正文开关 <span class="tip" tabindex="0" data-tip="强烈建议保持 0（关闭），仅排障时临时打开并配合单 Key 开关使用。">?</span></label>
+          <label class="fld">全局隐私正文开关 <span class="tip" tabindex="0" data-tip="建议保持 0（关闭），仅排障时临时打开并配合单 Key 开关使用。">?</span></label>
           <select id="set_global_save_payload">
             <option value="0">0 — 严格隐私隔离（推荐）</option>
             <option value="1">1 — 允许按 Key 单独留存</option>
@@ -436,25 +500,25 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     </div>
   </section>
 
-  <!-- ==================== 8. 一键迁机 & 服务日志 ==================== -->
+  <!-- ==================== 8. 迁机 & 服务日志 ==================== -->
   <section id="tab-ops" class="panel">
     <div class="page-head">
       <h2>
-        🧳 迁机与服务日志
-        <span class="tip" tabindex="0" data-tip="一键打包 SQLite 热备、Google 账号 Cookie 与 Mihomo 配置。迁往 GitHub 教育包 DigitalOcean/Azure 时导入此包并沿用同一 Cloudflare Tunnel Token，全站域名与群友 Key 零变化。">?</span>
+        迁机与服务日志
+        <span class="tip" tabindex="0" data-tip="一键打包 SQLite 热备、Google 账号 Cookie 与 Mihomo 配置。迁往新 VPS 时导入此包并复用同一 Cloudflare Tunnel Token，域名与群友 Key 零变化。">?</span>
       </h2>
     </div>
     <div class="card">
       <h3>一键无痛迁机包</h3>
       <div class="row-flex">
-        <a class="btn btn-amber" href="/__zy/admin/backup/export">⬇️ 导出迁移包 (.tar.gz)</a>
+        <a class="btn btn-primary" href="/__zy/admin/backup/export">导出迁移包 (.tar.gz)</a>
         <input type="file" id="migFileInput" accept=".tar.gz,.tgz" style="width:260px;" />
-        <button class="btn btn-green" onclick="importMigration()">⬆️ 导入迁移包</button>
+        <button class="btn btn-tonal" onclick="importMigration()">导入迁移包</button>
       </div>
     </div>
     <div class="card">
       <h3>
-        <span>📄 组件运行日志</span>
+        <span>组件运行日志</span>
         <div class="row-flex">
           <select id="logCompSel" style="width:150px;" onchange="loadCompLog()">
             <option value="gateway">gateway</option>
@@ -472,29 +536,28 @@ ADMIN_ZY_HTML = r"""<!doctype html>
 </main>
 
 <!-- ==================== MODALS ==================== -->
-<!-- ==================== LIVE OFFICIAL AI STUDIO LOGIN MODAL ==================== -->
 <div class="modal-bg" id="modalWebLogin">
   <div class="modal" style="max-width: 1140px; padding: 14px 16px;">
     <div class="row-flex" style="justify-content: space-between; margin-bottom: 10px;">
       <div class="row-flex">
-        <b>🌐 官方 Google AI Studio 网页直登</b>
+        <b>官方 Google AI Studio 远程应急登录</b>
         <span class="badge b-warn" id="wlBadge">正在启动浏览器...</span>
       </div>
       <div class="row-flex">
         <button class="btn btn-ghost btn-sm" onclick="wlSend({type:'back'})">← 后退</button>
         <button class="btn btn-ghost btn-sm" onclick="wlSend({type:'reload'})">↻ 刷新</button>
-        <button class="btn btn-green btn-sm" id="btnWlCapture" onclick="captureWebLogin()">✅ 我已登录，立即抓取入库</button>
+        <button class="btn btn-primary btn-sm" id="btnWlCapture" onclick="captureWebLogin()">我已登录，立即抓取入库</button>
         <button class="btn btn-red btn-sm" onclick="closeWebLogin()">关闭</button>
       </div>
     </div>
     <div class="row-flex" style="margin-bottom: 8px;">
-      <input id="wlUrlBar" value="https://aistudio.google.com/" style="flex:1; font-size:0.8rem; padding:5px 9px;"
+      <input id="wlUrlBar" value="https://aistudio.google.com/" style="flex:1; font-size:0.8rem; padding:6px 10px;"
         onkeydown="if(event.key==='Enter')wlSend({type:'navigate', url:this.value})" />
-      <input id="wlPasteBox" placeholder="快速输入/粘贴邮箱、密码或验证码，按回车发送" style="width:310px; font-size:0.8rem; padding:5px 9px;"
+      <input id="wlPasteBox" placeholder="快速输入/粘贴邮箱、密码或验证码，按回车发送" style="width:310px; font-size:0.8rem; padding:6px 10px;"
         onkeydown="if(event.key==='Enter'){wlSendText();}" />
       <button class="btn btn-ghost btn-sm" onclick="wlSendText()">发送文本</button>
     </div>
-    <div style="background:#000; border:1px solid var(--border); border-radius:10px; overflow:hidden; position:relative; text-align:center;">
+    <div style="background:#000; border:1px solid var(--border); border-radius:11px; overflow:hidden; position:relative; text-align:center;">
       <canvas id="wlCanvas" width="1100" height="720" tabindex="0"
         style="width:100%; max-height:70vh; aspect-ratio:1100/720; display:block; cursor:pointer; outline:none;"></canvas>
     </div>
@@ -503,28 +566,28 @@ ADMIN_ZY_HTML = r"""<!doctype html>
 
 <div class="modal-bg" id="modalLocalGuide" onclick="if(event.target===this)closeModal('modalLocalGuide')">
   <div class="modal">
-    <h3><span>💻 本地官方 AI Studio 登录同步（超简单 2 步）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalLocalGuide')">✕</button></h3>
-    <ol style="padding-left:18px; line-height:1.85;">
-      <li>点击 <b>「⬇️ 一键下载本地官登器 (.bat)」</b> 并<b>双击运行</b>（无需装 Python 或插件，使用 Windows 原生功能）。</li>
-      <li>电脑会自动弹开你本机的正版 Chrome / Edge 并打开官方 <code>aistudio.google.com</code>，用你的 <b>YubiKey / Passkey / Google 账号</b>正常登录。</li>
-      <li>进入 AI Studio 主界面后，黑框会自动抓取全部 <code>HttpOnly</code> Cookie、识别 Pro/Ultra 档位并推送回 Altare，提示 🎉 成功后关闭窗口即可，<b>之后电脑关机照常 24h 运行</b>！</li>
+    <h3><span>本地官方 AI Studio 登录同步（2 步完成）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalLocalGuide')">✕</button></h3>
+    <ol style="padding-left:18px; line-height:1.85; font-size:0.88rem;">
+      <li>点击<b>「下载本地官登器 (.bat)」</b>并<b>双击运行</b>（纯 Windows 原生能力，免装依赖与扩展）。</li>
+      <li>自动唤起本机正版 Chrome / Edge 打开官方 <code>aistudio.google.com</code>，使用你的 <b>YubiKey / Passkey / Google 账号</b>正常登录。</li>
+      <li>进入 AI Studio 主界面后自动提取全部 <code>HttpOnly</code> Cookie、识别 Pro/Ultra 档位并加密同步至 VPS，<b>之后本地电脑关机照常 24h 运行</b>。</li>
     </ol>
     <div class="row-flex" style="justify-content:flex-end; margin-top:12px;">
-      <a class="btn btn-amber btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="closeModal('modalLocalGuide');toast('已下载，双击运行即可！')">⬇️ 立即下载 (.bat)</a>
+      <a class="btn btn-primary btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="closeModal('modalLocalGuide');toast('已下载，双击运行即可')">立即下载 (.bat)</a>
     </div>
   </div>
 </div>
 
 <div class="modal-bg" id="modalExtGuide" onclick="if(event.target===this)closeModal('modalExtGuide')">
   <div class="modal">
-    <h3><span>🧩 浏览器一键抓号插件（3 步）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalExtGuide')">✕</button></h3>
-    <ol style="padding-left:18px; line-height:1.8;">
-      <li>点击「下载插件 (.zip)」并解压到一个固定文件夹。</li>
-      <li>在 Edge 打开 <code>edge://extensions</code>（或 Chrome 打开 <code>chrome://extensions</code>），右上角打开<b>「开发人员模式」</b>→ 点<b>「加载解压缩的扩展」</b>选择解压目录。</li>
-      <li>在浏览器正常登录 <code>aistudio.google.com</code>，点插件图标 → 点<b>「复制 Cookie JSON」</b>，回来贴进「➕ 导入账号」即可自动识别所有登录的 Pro/Ultra 账号！（以后电脑关机照常 24h 运行）</li>
+    <h3><span>浏览器抓号插件说明</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalExtGuide')">✕</button></h3>
+    <ol style="padding-left:18px; line-height:1.8; font-size:0.88rem;">
+      <li>下载插件压缩包并解压到固定文件夹。</li>
+      <li>打开浏览器扩展页（<code>edge://extensions</code> 或 <code>chrome://extensions</code>），开启<b>开发人员模式</b> → <b>加载解压缩的扩展</b>。</li>
+      <li>登录 <code>aistudio.google.com</code> 后点击扩展复制 Cookie JSON，粘贴至「导入账号」即可自动探测入库。</li>
     </ol>
     <div class="row-flex" style="justify-content:flex-end; margin-top:12px;">
-      <a class="btn btn-amber btn-sm" href="/__zy/admin/extension/download">⬇️ 下载插件 (.zip)</a>
+      <a class="btn btn-primary btn-sm" href="/__zy/admin/extension/download">下载插件 (.zip)</a>
       <button class="btn btn-ghost btn-sm" onclick="closeModal('modalExtGuide');openModal('modalImportAcc')">去粘贴导入</button>
     </div>
   </div>
@@ -532,25 +595,25 @@ ADMIN_ZY_HTML = r"""<!doctype html>
 
 <div class="modal-bg" id="modalImportAcc" onclick="if(event.target===this)closeModal('modalImportAcc')">
   <div class="modal">
-    <h3><span>➕ 导入 Google 账号（自动探测多号与档位）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalImportAcc')">✕</button></h3>
+    <h3><span>导入 Google 账号（自动探测多号与档位）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalImportAcc')">✕</button></h3>
     <div style="margin-bottom:10px;">
       <label class="fld">账号备注前缀</label>
       <input id="impAccPrefix" value="Google" />
     </div>
     <div>
       <label class="fld">Cookie 内容 <span class="tip" tabindex="0" data-tip="粘贴插件复制的 Cookie JSON、Cookie-Editor JSON 或原始 Cookie 请求头，后端自动探测 u/0, u/1... 并识别 Pro/Ultra 档位。">?</span></label>
-      <textarea id="impAccCookies" rows="6" placeholder="粘贴 Cookie JSON 或 Cookie 字符串..."></textarea>
+      <textarea id="impAccCookies" rows="6" class="mono" placeholder="粘贴 Cookie JSON 或 Cookie 字符串..."></textarea>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalImportAcc')">取消</button>
-      <button class="btn btn-amber" id="btnDoImportAcc" onclick="doImportAccounts()">开始探测并导入</button>
+      <button class="btn btn-primary" id="btnDoImportAcc" onclick="doImportAccounts()">开始探测并导入</button>
     </div>
   </div>
 </div>
 
 <div class="modal-bg" id="modalNewKey" onclick="if(event.target===this)closeModal('modalNewKey')">
   <div class="modal">
-    <h3><span>➕ 签发手工独立 Key</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalNewKey')">✕</button></h3>
+    <h3><span>签发手工独立 Key</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalNewKey')">✕</button></h3>
     <div class="grid-2" style="gap:10px;">
       <div><label class="fld">备注名</label><input id="mkName" placeholder="如 亲友A" /></div>
       <div><label class="fld">每分钟限速 (RPM)</label><input id="mkRpm" type="number" value="10" /></div>
@@ -573,7 +636,7 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalNewKey')">取消</button>
-      <button class="btn btn-amber" onclick="createManualKey()">创建并复制 Key</button>
+      <button class="btn btn-primary" onclick="createManualKey()">创建并复制 Key</button>
     </div>
   </div>
 </div>
@@ -592,14 +655,14 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalEditUser')">取消</button>
-      <button class="btn btn-amber" onclick="saveUserQuota()">保存覆写</button>
+      <button class="btn btn-primary" onclick="saveUserQuota()">保存覆写</button>
     </div>
   </div>
 </div>
 
 <div class="modal-bg" id="modalBucket" onclick="if(event.target===this)closeModal('modalBucket')">
   <div class="modal">
-    <h3><span>🎛️ 编辑模型配额桶</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalBucket')">✕</button></h3>
+    <h3><span>编辑模型配额桶</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalBucket')">✕</button></h3>
     <div class="grid-2" style="gap:10px;">
       <div><label class="fld">桶 ID（如 4C / 3.8-Flash）</label><input id="bkId" /></div>
       <div><label class="fld">展示名称</label><input id="bkName" /></div>
@@ -608,7 +671,7 @@ ADMIN_ZY_HTML = r"""<!doctype html>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalBucket')">取消</button>
-      <button class="btn btn-amber" onclick="saveBucket()">保存</button>
+      <button class="btn btn-primary" onclick="saveBucket()">保存</button>
     </div>
   </div>
 </div>
@@ -617,6 +680,8 @@ ADMIN_ZY_HTML = r"""<!doctype html>
 <div id="zyTipBox" role="tooltip"></div>
 
 <script>
+__THEME_WIDGET_JS__
+
 let CSRF = '';
 async function api(url, opts = {}) {
   opts.headers = Object.assign({}, opts.headers || {});
@@ -630,10 +695,18 @@ async function api(url, opts = {}) {
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg; el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2500);
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2500);
 }
 function openModal(id) { document.getElementById(id).classList.add('open'); }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const open = Array.from(document.querySelectorAll('.modal-bg.open'));
+    const top = open[open.length - 1];
+    if (top && top.id !== 'modalWebLogin') top.classList.remove('open');
+  }
+});
 function fmtTok(n) {
   n = Number(n || 0);
   if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
@@ -680,28 +753,28 @@ async function loadAccountsTab() {
     const rows = accs.map(a => {
       const t = (a.tier || 'Free');
       const tCls = t.toLowerCase().includes('ultra') ? 'b-ultra' : (t.toLowerCase() === 'pro' ? 'b-info' : 'b-dim');
-      const stBadge = a.session_expired ? '<span class="badge b-err">Cookie失效</span>' :
-                      (!a.enabled ? '<span class="badge b-warn">已停用</span>' : '<span class="badge b-ok">在线可用</span>');
+      const stBadge = a.session_expired ? '<span class="dot-st dot-err">Cookie 失效</span>' :
+                      (!a.enabled ? '<span class="dot-st dot-warn">已停用</span>' : '<span class="dot-st dot-ok">在线可用</span>');
       const primaryAcc = (a.email && (!a.name || a.name === 'Google')) ? a.email : (a.name || a.email || a.id);
       const subAcc = (a.email && primaryAcc !== a.email)
         ? a.email
         : (a.email ? `${a.name || 'Google'} · ${a.id}` : `未检测邮箱 · ${a.id}`);
       return `<tr>
-        <td><b>${primaryAcc}</b><div class="muted">${subAcc}</div></td>
-        <td><span class="badge ${tCls}">${t}</span></td>
+        <td><b>${escAttr(primaryAcc)}</b><div class="muted mono" style="font-size:0.76rem;">${escAttr(subAcc)}</div></td>
+        <td><span class="badge ${tCls}">${escAttr(t)}</span></td>
         <td>${stBadge}</td>
         <td>${a.today_total_requests || 0} 次 <span class="tok-sub">${fmtTok(a.today_total_tokens)} tok</span></td>
         <td class="row-flex">
-          <button class="btn btn-ghost btn-sm" onclick="accAction('${a.id}','toggle')">${a.enabled ? '停用' : '启用'}</button>
-          <button class="btn btn-ghost btn-sm" onclick="accAction('${a.id}','detect_tier')">测档位</button>
-          <button class="btn btn-ghost btn-sm" onclick="accAction('${a.id}','clear_cooldown')">清冷却</button>
-          <button class="btn btn-red btn-sm" onclick="if(confirm('确认删除该账号？'))accAction('${a.id}','delete')">删除</button>
+          <button class="btn btn-ghost btn-sm" onclick="accAction('${escAttr(a.id)}','toggle')">${a.enabled ? '停用' : '启用'}</button>
+          <button class="btn btn-ghost btn-sm" onclick="accAction('${escAttr(a.id)}','detect_tier')">测档位</button>
+          <button class="btn btn-ghost btn-sm" onclick="accAction('${escAttr(a.id)}','clear_cooldown')">清冷却</button>
+          <button class="btn btn-red btn-sm" onclick="if(confirm('确认删除该账号？'))accAction('${escAttr(a.id)}','delete')">删除</button>
         </td>
       </tr>`;
     }).join('');
     document.getElementById('accountsTable').innerHTML =
       '<thead><tr><th>账号 / 邮箱</th><th>订阅档位</th><th>状态</th><th>今日消耗</th><th>操作</th></tr></thead><tbody>' +
-      (rows || '<tr><td colspan="5" class="muted" style="padding:18px 10px;">尚未添加 Google 账号，请点击上方「下载插件」或「➕ 导入账号」快速入库。</td></tr>') + '</tbody>';
+      (rows || '<tr><td colspan="5" class="muted" style="padding:20px 10px;">尚未添加 Google 账号，点击上方「本地官登一键抓号」或「粘贴 Cookie」即可快速入库。</td></tr>') + '</tbody>';
   } catch (e) { toast('读取账号池失败: ' + e.message); }
 }
 async function doImportAccounts() {
@@ -715,7 +788,7 @@ async function doImportAccounts() {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ cookies, name_prefix })
     });
-    toast(`导入成功！共探测入库 ${r.imported_count || 0} 个 Google 账号`);
+    toast(`导入成功，共探测入库 ${r.imported_count || 0} 个 Google 账号`);
     document.getElementById('impAccCookies').value = '';
     closeModal('modalImportAcc');
     loadAccountsTab();
@@ -740,14 +813,14 @@ async function loadKeysTab() {
       const tu = u.today_usage || {};
       const uText = Object.entries(tu).filter(([k]) => k !== '__total__').map(([k,v]) => `${k}:${v}`).join(' ') || '0';
       return `<tr>
-        <td><b>${u.global_name || u.username}</b><div class="muted">${u.discord_id}</div></td>
-        <td><span class="badge b-info">${u.tier_id}</span></td>
-        <td>${uText}</td>
-        <td>${u.custom_rpm_limit ?? '默认'}</td>
+        <td><b>${escAttr(u.global_name || u.username)}</b><div class="muted mono" style="font-size:0.76rem;">${escAttr(u.discord_id)}</div></td>
+        <td><span class="badge b-primary">${escAttr(u.tier_id)}</span></td>
+        <td class="mono">${escAttr(uText)}</td>
+        <td>${escAttr(u.custom_rpm_limit ?? '默认')}</td>
         <td>${u.is_banned ? '<span class="badge b-err">已封禁</span>' : '<span class="badge b-ok">正常</span>'}</td>
         <td class="row-flex">
           <button class="btn btn-ghost btn-sm" data-did="${escAttr(u.discord_id)}" data-uname="${escAttr(u.global_name || u.username)}" onclick="openEditUser(this.dataset.did, this.dataset.uname)">调额度</button>
-          <button class="btn ${u.is_banned ? 'btn-green' : 'btn-red'} btn-sm" onclick="toggleBan('${u.discord_id}', ${!u.is_banned})">${u.is_banned ? '解封' : '封禁'}</button>
+          <button class="btn ${u.is_banned ? 'btn-green' : 'btn-red'} btn-sm" onclick="toggleBan('${escAttr(u.discord_id)}', ${!u.is_banned})">${u.is_banned ? '解封' : '封禁'}</button>
         </td>
       </tr>`;
     }).join('');
@@ -758,12 +831,12 @@ async function loadKeysTab() {
     const kRows = (d.keys || []).map(k => {
       const stCls = k.status_label === 'active' ? 'b-ok' : (k.status_label === 'disabled' ? 'b-warn' : 'b-err');
       return `<tr>
-        <td><b>${k.name}</b><div class="muted">${k.owner_type} · ${k.key_preview}</div></td>
-        <td><span class="badge ${stCls}">${k.status_label}</span></td>
+        <td><b>${escAttr(k.name)}</b><div class="muted mono" style="font-size:0.76rem;">${escAttr(k.owner_type)} · ${escAttr(k.key_preview)}</div></td>
+        <td><span class="badge ${stCls}">${escAttr(k.status_label)}</span></td>
         <td>${k.total_used} / ${k.total_limit < 0 ? '∞' : k.total_limit}</td>
-        <td>${k.save_payload ? '<span class="badge b-warn">存正文</span>' : '<span class="badge b-ok">隐私隔离</span>'}</td>
+        <td>${k.save_payload ? '<span class="badge b-warn">存正文</span>' : '<span class="badge b-primary">隐私隔离</span>'}</td>
         <td class="row-flex">
-          <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard.writeText('${k.key_value}');toast('已复制 Key')">复制</button>
+          <button class="btn btn-tonal btn-sm" data-kv="${escAttr(k.key_value)}" onclick="navigator.clipboard.writeText(this.dataset.kv);toast('已复制 Key')">复制</button>
           <button class="btn btn-ghost btn-sm" onclick="toggleKeyField(${k.id}, 'enabled', ${!k.enabled})">${k.enabled ? '停用' : '启用'}</button>
           <button class="btn btn-ghost btn-sm" onclick="toggleKeyField(${k.id}, 'save_payload', ${!k.save_payload})">切隐私</button>
           <button class="btn btn-red btn-sm" onclick="deleteKey(${k.id})">删除</button>
@@ -860,31 +933,36 @@ async function loadModelsTab() {
     window._BUCKETS = d.buckets || [];
     document.getElementById('bucketsGrid').innerHTML = window._BUCKETS.map((b, idx) => `
       <div class="kpi">
-        <div class="lbl">${b.display_name} <span class="tip" tabindex="0" data-tip="匹配关键词：${escAttr((b.match_patterns || []).join(', '))}">?</span></div>
-        <div class="val" style="display:flex;justify-content:space-between;align-items:center;">
+        <div class="lbl">${escAttr(b.display_name)} <span class="tip" tabindex="0" data-tip="匹配关键词：${escAttr((b.match_patterns || []).join(', '))}">?</span></div>
+        <div class="val" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
           <span>${b.default_daily_limit < 0 ? '不限' : b.default_daily_limit + ' 次/天'}</span>
-          <button class="btn btn-ghost btn-sm" onclick="editBucket(window._BUCKETS[${idx}])">改额度</button>
+          <button class="btn btn-tonal btn-sm" onclick="editBucket(window._BUCKETS[${idx}])">改额度</button>
         </div>
       </div>
     `).join('');
 
+    const cntBadge = document.getElementById('liveModelCountBadge');
     if (d.live_model_count > 0) {
-      document.getElementById('liveModelCountBadge').textContent = `已与 AI Studio 同步 (${d.live_model_count} 个在线模型)`;
+      cntBadge.textContent = `AI Studio 实时同步 (${d.live_model_count} 个在线模型)`;
+      cntBadge.className = 'badge b-primary';
+    } else {
+      cntBadge.textContent = '配置基准表';
+      cntBadge.className = 'badge b-dim';
     }
     const rows = (d.reference_rows || []).map(r => {
       const liveTag = r.live_discovered === true ? '<span class="badge b-ok" style="margin-left:6px;">在线</span>' :
                       (r.live_discovered === false ? '<span class="badge b-dim" style="margin-left:6px;">未发现</span>' : '');
       return `<tr>
-        <td><b>${r.family}</b>${liveTag}<div class="muted" style="font-size:0.74rem;">${r.model_id || ''}</div></td>
-        <td><span class="badge ${r.min_tier.includes('Ultra') ? 'b-ultra' : (r.min_tier.includes('Pro') ? 'b-info' : 'b-ok')}">${r.min_tier}</span></td>
-        <td class="muted">${r.free}</td>
-        <td class="muted">${r.plus}</td>
-        <td>${r.pro}</td>
-        <td><b>${r.ultra}</b></td>
+        <td><b>${escAttr(r.family)}</b>${liveTag}<div class="muted mono" style="font-size:0.74rem;">${escAttr(r.model_id || '')}</div></td>
+        <td><span class="badge ${r.min_tier.includes('Ultra') ? 'b-ultra' : (r.min_tier.includes('Pro') ? 'b-info' : 'b-ok')}">${escAttr(r.min_tier)}</span></td>
+        <td class="muted">${escAttr(r.free)}</td>
+        <td class="muted">${escAttr(r.plus)}</td>
+        <td>${escAttr(r.pro)}</td>
+        <td><b>${escAttr(r.ultra)}</b></td>
       </tr>`;
     }).join('');
     document.getElementById('tierRefTable').innerHTML =
-      '<thead><tr><th>模型家族（实测在线）</th><th>最低订阅</th><th>Free</th><th>Plus</th><th>Pro</th><th>Ultra / 20X</th></tr></thead><tbody>' + rows + '</tbody>';
+      '<thead><tr><th>模型家族</th><th>最低订阅</th><th>Free</th><th>Plus</th><th>Pro</th><th>Ultra / 20X</th></tr></thead><tbody>' + rows + '</tbody>';
   } catch (e) { toast(e.message); }
 }
 function editBucket(b) {
@@ -916,13 +994,13 @@ async function loadMihomoTab() {
   try {
     const d = await api('/__zy/admin/mihomo/status');
     document.getElementById('mihomoStatusLine').innerHTML =
-      `状态：<b>${d.reachable ? '在线' : '未连接'}</b> · 本机出口：<code>${d.proxy_url}</code> · 当前节点：<b>${d.active_node || '-'}</b>` +
-      (d.auto_resolved_node ? ` (自动: ${d.auto_resolved_node})` : '');
+      `<span class="dot-st ${d.reachable ? 'dot-ok' : 'dot-err'}">${d.reachable ? '在线' : '未连接'}</span> · 本机出口：<code class="mono">${escAttr(d.proxy_url)}</code> · 当前节点：<b>${escAttr(d.active_node || '-')}</b>` +
+      (d.auto_resolved_node ? ` (自动优选: ${escAttr(d.auto_resolved_node)})` : '');
     const rows = (d.nodes || []).map(n => `<tr>
-      <td><b>${n.name}</b> ${n.selected ? '<span class="badge b-ok">使用中</span>' : ''}</td>
-      <td>${n.type}</td>
-      <td>${n.delay_ms > 0 ? n.delay_ms + ' ms' : (n.delay_ms < 0 ? '超时' : '--')}</td>
-      <td><button class="btn btn-ghost btn-sm" data-node="${escAttr(n.name)}" onclick="selectNode(this.dataset.node)">切换</button></td>
+      <td><b>${escAttr(n.name)}</b> ${n.selected ? '<span class="badge b-primary" style="margin-left:6px;">使用中</span>' : ''}</td>
+      <td><span class="badge b-dim">${escAttr(n.type)}</span></td>
+      <td>${n.delay_ms > 0 ? `<span class="badge ${n.delay_ms < 500 ? 'b-ok' : 'b-warn'}">${n.delay_ms} ms</span>` : (n.delay_ms < 0 ? '<span class="badge b-err">超时</span>' : '--')}</td>
+      <td><button class="btn ${n.selected ? 'btn-tonal' : 'btn-ghost'} btn-sm" data-node="${escAttr(n.name)}" onclick="selectNode(this.dataset.node)">${n.selected ? '当前节点' : '切换'}</button></td>
     </tr>`).join('');
     document.getElementById('mihomoNodesTable').innerHTML =
       '<thead><tr><th>节点</th><th>类型</th><th>Google 延迟</th><th>操作</th></tr></thead><tbody>' +
@@ -950,7 +1028,7 @@ async function selectNode(name) {
   } catch (e) { toast(e.message); }
 }
 async function testMihomoDelays() {
-  toast('测速中...');
+  toast('正在并发测试 Google 延迟...');
   try { await api('/__zy/admin/mihomo/test-delay', { method: 'POST' }); toast('测速完成'); loadMihomoTab(); }
   catch (e) { toast(e.message); }
 }
@@ -962,53 +1040,55 @@ async function loadMonitorTab() {
     const v = d.vps || {};
     const s = d.summary || {};
     document.getElementById('vpsKpis').innerHTML = `
-      <div class="kpi"><div class="lbl">CPU 负载</div><div class="val">${v.cpu_percent}% <span class="muted">(${v.cpu_cores}核)</span></div></div>
-      <div class="kpi"><div class="lbl">内存占用</div><div class="val">${v.mem_used_mb} / ${v.mem_total_mb} MB</div></div>
-      <div class="kpi"><div class="lbl">磁盘占用</div><div class="val">${v.disk_used_gb} / ${v.disk_total_gb} GB</div></div>
-      <div class="kpi"><div class="lbl">网速 (↓ / ↑)</div><div class="val">${v.net_rx_kbps} / ${v.net_tx_kbps} <span class="muted">KB/s</span></div></div>
-      <div class="kpi"><div class="lbl">Discord 成员</div><div class="val">${s.discord_users_total || 0}</div></div>
-      <div class="kpi"><div class="lbl">活跃 Key</div><div class="val">${s.keys_active || 0} / ${s.keys_total || 0}</div></div>
-      <div class="kpi"><div class="lbl">今日成功 (PT ${s.pt_date || ''})</div><div class="val">${s.today_success || 0}</div></div>
-      <div class="kpi"><div class="lbl">今日异常</div><div class="val">${s.today_errors || 0}</div></div>
+      <div class="kpi surface"><div class="lbl">CPU 负载</div><div class="val">${v.cpu_percent}% <span class="muted">(${v.cpu_cores}核)</span></div></div>
+      <div class="kpi surface"><div class="lbl">内存占用</div><div class="val">${v.mem_used_mb} / ${v.mem_total_mb} MB</div></div>
+      <div class="kpi surface"><div class="lbl">磁盘占用</div><div class="val">${v.disk_used_gb} / ${v.disk_total_gb} GB</div></div>
+      <div class="kpi surface"><div class="lbl">网速 (↓ / ↑)</div><div class="val">${v.net_rx_kbps} / ${v.net_tx_kbps} <span class="muted">KB/s</span></div></div>
+      <div class="kpi surface"><div class="lbl">Discord 成员</div><div class="val">${s.discord_users_total || 0}</div></div>
+      <div class="kpi surface"><div class="lbl">活跃 Key</div><div class="val">${s.keys_active || 0} / ${s.keys_total || 0}</div></div>
+      <div class="kpi surface"><div class="lbl">今日成功 (PT ${escAttr(s.pt_date || '')})</div><div class="val" style="color:var(--primary-ink);">${s.today_success || 0}</div></div>
+      <div class="kpi surface"><div class="lbl">今日异常</div><div class="val">${s.today_errors || 0}</div></div>
     `;
     const svcs = d.services || {};
     document.getElementById('svcHealth').innerHTML = Object.entries(svcs).map(([k, info]) => `
       <div class="kpi">
-        <div class="lbl">${k}</div>
-        <div style="margin-top:6px;"><span class="badge ${info.online ? 'b-ok' : 'b-err'}">${info.online ? '在线' : '离线'}</span>
-        <span class="muted" style="margin-left:6px;">${info.detail || ''}</span></div>
+        <div class="lbl">${escAttr(k)}</div>
+        <div style="margin-top:6px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span class="dot-st ${info.online ? 'dot-ok' : 'dot-err'}">${info.online ? '在线' : '离线'}</span>
+          <span class="muted mono" style="font-size:0.76rem;">${escAttr(info.detail || '')}</span>
+        </div>
       </div>
     `).join('');
 
     const mat = d.matrix;
     const tbl = document.getElementById('matrixTable');
     if (!mat || !mat.accounts || !mat.accounts.length) {
-      tbl.innerHTML = '<tr><td class="muted" style="padding:16px 10px;">暂无 Google 账号数据，请先在左侧「🤖 Google 账号池」添加账号。</td></tr>';
+      tbl.innerHTML = '<tr><td class="muted" style="padding:18px 10px;">暂无 Google 账号数据，请先在左侧「Google 账号池」添加账号。</td></tr>';
       return;
     }
     if (mat.strategy) document.getElementById('rotatorStrategySel').value = mat.strategy;
     const models = mat.models || [];
     const labels = mat.model_labels || {};
     let html = '<thead><tr><th>账号 / 邮箱</th><th>档位</th><th>状态</th>' +
-      models.map(m => `<th>${labels[m] || m}</th>`).join('') + '</tr></thead><tbody>';
+      models.map(m => `<th>${escAttr(labels[m] || m)}</th>`).join('') + '</tr></thead><tbody>';
     for (const acc of mat.accounts) {
-      const stBadge = acc.session_expired ? '<span class="badge b-err">失效</span>' :
-                      (!acc.enabled ? '<span class="badge b-warn">停用</span>' : '<span class="badge b-ok">正常</span>');
+      const stBadge = acc.session_expired ? '<span class="dot-st dot-err">失效</span>' :
+                      (!acc.enabled ? '<span class="dot-st dot-warn">停用</span>' : '<span class="dot-st dot-ok">正常</span>');
       const primaryAcc = (acc.email && (!acc.name || acc.name === 'Google')) ? acc.email : (acc.name || acc.email || acc.account_id);
       const subAcc = (acc.email && primaryAcc !== acc.email)
         ? acc.email
         : (acc.email ? `${acc.name || 'Google'} · ${acc.account_id}` : `未检测邮箱 · ${acc.account_id}`);
-      html += `<tr><td><b>${primaryAcc}</b><div class="muted">${subAcc}</div></td><td><span class="badge ${String(acc.tier).toLowerCase().includes('ultra') ? 'b-ultra' : 'b-info'}">${acc.tier}</span></td><td>${stBadge}</td>`;
+      html += `<tr><td><b>${escAttr(primaryAcc)}</b><div class="muted mono" style="font-size:0.75rem;">${escAttr(subAcc)}</div></td><td><span class="badge ${String(acc.tier).toLowerCase().includes('ultra') ? 'b-ultra' : 'b-info'}">${escAttr(acc.tier)}</span></td><td>${stBadge}</td>`;
       for (const m of models) {
         const c = (acc.models || {})[m] || {};
         if (c.supported === false) {
-          html += `<td><span class="badge b-dim">仅 ${c.required_tier || '高阶'}</span></td>`;
+          html += `<td><span class="badge b-dim">仅 ${escAttr(c.required_tier || '高阶')}</span></td>`;
           continue;
         }
         const cls = !c.available ? 'b-err' : (c.remaining_pct < 25 ? 'b-warn' : 'b-ok');
         const txt = c.cooldown_remaining > 0 ? `冷却 ${c.cooldown_remaining}s` : `${c.used || 0}/${c.limit || 0}`;
         const tokLine = c.token_limit > 0 ? `<span class="tok-sub">${fmtTok(c.tokens_used)}/${fmtTok(c.token_limit)}</span>` : '';
-        html += `<td><span class="badge ${cls}">${txt}</span>${tokLine}</td>`;
+        html += `<td><span class="badge ${cls}">${escAttr(txt)}</span>${tokLine}</td>`;
       }
       html += '</tr>';
     }
@@ -1033,17 +1113,17 @@ async function loadLogsTab() {
   try {
     const d = await api(`/__zy/admin/logs?limit=120&search=${q}`);
     const rows = (d.items || []).map(l => `<tr>
-      <td>${new Date(l.ts * 1000).toLocaleString()}</td>
-      <td><b>${l.key_name}</b></td>
-      <td><span class="badge b-info">${l.protocol}</span> ${l.model} <span class="badge b-warn">${l.bucket_id}</span></td>
+      <td class="muted">${escAttr(new Date(l.ts * 1000).toLocaleString())}</td>
+      <td><b>${escAttr(l.key_name)}</b></td>
+      <td><span class="badge b-info">${escAttr(l.protocol)}</span> <span class="mono">${escAttr(l.model)}</span> <span class="badge b-primary">${escAttr(l.bucket_id)}</span></td>
       <td><span class="badge ${l.status_code === 200 ? 'b-ok' : 'b-err'}">${l.status_code}</span></td>
       <td>${Math.round(l.duration_ms)} ms</td>
       <td>${l.total_tokens || 0}</td>
-      <td class="muted">${l.error_message || (l.has_payload ? '[已留存]' : '[隐私不留正文]')}</td>
+      <td class="muted">${escAttr(l.error_message || (l.has_payload ? '已留存' : '隐私隔离'))}</td>
     </tr>`).join('');
     document.getElementById('logsTable').innerHTML =
       '<thead><tr><th>时间</th><th>Key</th><th>协议 / 模型 / 桶</th><th>状态</th><th>耗时</th><th>Tokens</th><th>说明</th></tr></thead><tbody>' +
-      (rows || '<tr><td colspan="7" class="muted">暂无日志</td></tr>') + '</tbody>';
+      (rows || '<tr><td colspan="7" class="muted">暂无调用记录</td></tr>') + '</tbody>';
   } catch (e) { toast(e.message); }
 }
 async function loadSettingsTab() {
@@ -1156,7 +1236,7 @@ function bindWlCanvasEvents() {
     wlSend({ type: 'mouse', eventType: 'mouseWheel', x, y, deltaX: ev.deltaX, deltaY: ev.deltaY });
   }, { passive: false });
   c.addEventListener('keydown', ev => {
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') return; // let paste handler fire
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') return;
     ev.preventDefault();
     if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
       wlSend({ type: 'insertText', text: ev.key });
@@ -1205,7 +1285,7 @@ async function openWebLogin(useProxy = true) {
         if (m.ready && !WL_AUTO_CAPTURED) {
           WL_AUTO_CAPTURED = true;
           badge.className = 'badge b-ok';
-          badge.textContent = '✅ 已检测到登录态，正在自动抓号入库...';
+          badge.textContent = '已检测到登录态，正在自动抓号入库...';
           captureWebLogin();
         }
       } else if (m.type === 'error') {
@@ -1228,14 +1308,14 @@ async function captureWebLogin() {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ name_prefix: 'Google' })
     });
-    toast(`🎉 抓取成功！自动入库 ${r.imported_count || 1} 个账号，已释放浏览器内存`);
+    toast(`抓取成功，自动入库 ${r.imported_count || 1} 个账号，已释放浏览器内存`);
     await closeWebLogin(false);
     loadAccountsTab();
   } catch (e) {
     WL_AUTO_CAPTURED = false;
     toast(e.message);
   } finally {
-    btn.disabled = false; btn.textContent = '✅ 我已登录，立即抓取入库';
+    btn.disabled = false; btn.textContent = '我已登录，立即抓取入库';
   }
 }
 
@@ -1247,57 +1327,13 @@ async function closeWebLogin(callStop = true) {
   }
 }
 
-/* ==================== VIEWPORT-SAFE FLOATING ? TOOLTIP PORTAL ==================== */
-(function initFloatingTooltips() {
-  const box = document.getElementById('zyTipBox');
-  let activeTip = null;
-  function showTip(el) {
-    const text = el.getAttribute('data-tip');
-    if (!text) return;
-    activeTip = el;
-    box.textContent = text;
-    box.style.left = '0px';
-    box.style.top = '0px';
-    box.classList.add('show');
-    const r = el.getBoundingClientRect();
-    const bw = box.offsetWidth;
-    const bh = box.offsetHeight;
-    const pad = 10;
-    // Prefer below if near top edge, otherwise above unless not enough room
-    let top = (r.top < bh + 20) ? (r.bottom + 8) : (r.top - bh - 8);
-    if (top + bh > window.innerHeight - pad) top = Math.max(pad, r.top - bh - 8);
-    if (top < pad) top = pad;
-    let left = r.left + (r.width / 2) - (bw / 2);
-    if (left < pad) left = pad;
-    if (left + bw > window.innerWidth - pad) left = Math.max(pad, window.innerWidth - bw - pad);
-    box.style.left = Math.round(left) + 'px';
-    box.style.top = Math.round(top) + 'px';
-  }
-  function hideTip() {
-    activeTip = null;
-    box.classList.remove('show');
-    box.style.left = '-9999px';
-    box.style.top = '-9999px';
-  }
-  document.addEventListener('mouseover', e => {
-    const t = e.target && e.target.closest ? e.target.closest('.tip[data-tip]') : null;
-    if (t) showTip(t);
-  });
-  document.addEventListener('mouseout', e => {
-    if (activeTip && (!e.relatedTarget || !activeTip.contains(e.relatedTarget))) hideTip();
-  });
-  document.addEventListener('focusin', e => {
-    const t = e.target && e.target.closest ? e.target.closest('.tip[data-tip]') : null;
-    if (t) showTip(t);
-  });
-  document.addEventListener('focusout', e => {
-    if (activeTip) hideTip();
-  });
-  window.addEventListener('scroll', hideTip, true);
-})();
-
 initCsrf().then(loadAccountsTab);
 </script>
 </body>
 </html>
 """
+    .replace("__THEME_BOOT_SCRIPT__", THEME_BOOT_SCRIPT)
+    .replace("__THEME_SHARED_CSS__", THEME_SHARED_CSS)
+    .replace("__THEME_SWITCHER_HTML__", THEME_SWITCHER_HTML)
+    .replace("__THEME_WIDGET_JS__", THEME_WIDGET_JS)
+)

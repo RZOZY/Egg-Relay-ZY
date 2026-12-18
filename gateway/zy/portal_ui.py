@@ -1,228 +1,317 @@
-"""Community Charity Portal HTML UI (Discord login, PT quota view, SillyTavern-only setup guide)."""
+"""Community Charity Portal HTML UI (GGGateway minimalist pale-teal style, 3-mode theme, SillyTavern-only guide)."""
 
 from __future__ import annotations
 
-PORTAL_HTML = r"""<!doctype html>
+from .ui_theme import (
+    THEME_BOOT_SCRIPT,
+    THEME_SHARED_CSS,
+    THEME_SWITCHER_HTML,
+    THEME_WIDGET_JS,
+)
+
+PORTAL_HTML = (
+    r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Egg-Relay-ZY 公益发鸡蛋站</title>
+<title>Egg-Relay-ZY 公益站</title>
+__THEME_BOOT_SCRIPT__
 <style>
-  :root {
-    --bg: #0f172a;
-    --card: #1e293b;
-    --card-2: #162032;
-    --border: rgba(148, 163, 184, 0.18);
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #f59e0b;
-    --accent-2: #38bdf8;
-    --green: #22c55e;
-    --red: #ef4444;
-    --discord: #5865F2;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: radial-gradient(circle at top right, #1e293b, #0b1120 60%);
-    color: var(--text); min-height: 100vh; line-height: 1.6;
-  }
-  .wrap { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
-  header {
+__THEME_SHARED_CSS__
+
+  .wrap { max-width: 920px; margin: 0 auto; padding: 22px 16px 64px; }
+  header.topbar {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 12px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+    gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .brand h1 { margin: 0; font-size: 1.35rem; font-weight: 700; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
-    border-radius: 999px; font-size: 0.82rem; background: rgba(245, 158, 11, 0.15); color: #fcd34d;
-    border: 1px solid rgba(245, 158, 11, 0.35);
+  .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+  .brand-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }
+  .top-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* GGGateway Notice Banner */
+  .notice {
+    padding: 11px 14px; border-radius: 12px; margin-bottom: 12px; font-size: 0.86rem; line-height: 1.55;
+    border: 1px solid var(--border); background: var(--surface); display: flex; align-items: flex-start; gap: 10px;
   }
-  .card {
-    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-    padding: 20px; margin-bottom: 18px; box-shadow: 0 10px 30px rgba(0,0,0,0.22);
+  .notice-err { background: var(--err-soft); border-color: rgba(214, 54, 56, 0.25); color: var(--err); }
+  .notice-info { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary-ink); }
+
+  /* GGGateway Dashboard Hero Endpoint Row */
+  .endpoint-hero {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   }
-  .card h2 { margin: 0 0 12px; font-size: 1.08rem; display: flex; align-items: center; gap: 8px; }
-  .muted { color: var(--muted); font-size: 0.9rem; }
-  .btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    border: none; border-radius: 10px; padding: 10px 16px; font-size: 0.92rem; font-weight: 600;
-    cursor: pointer; transition: transform .12s, opacity .12s; color: #fff; text-decoration: none;
+  .endpoint-click {
+    flex: 1; min-width: 220px; cursor: pointer; padding: 4px 6px; margin: -4px -6px;
+    border-radius: 10px; transition: background .14s ease;
   }
-  .btn:hover { opacity: 0.92; transform: translateY(-1px); }
-  .btn-discord { background: var(--discord); }
-  .btn-primary { background: linear-gradient(135deg, #f59e0b, #ea580c); }
-  .btn-ghost { background: rgba(148,163,184,0.14); color: var(--text); border: 1px solid var(--border); }
-  .btn-danger { background: rgba(239,68,68,0.18); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
-  .btn-sm { padding: 6px 12px; font-size: 0.82rem; border-radius: 8px; }
-  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-  .stat-box {
-    background: var(--card-2); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+  .endpoint-click:hover { background: var(--surface-low); }
+  .ep-label {
+    font-size: 0.76rem; font-weight: 600; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 5px; margin-bottom: 3px;
   }
-  .stat-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
-  .dot-green { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .dot-amber { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
-  .dot-red { background: var(--red); box-shadow: 0 0 8px var(--red); }
-  .bar-bg { height: 8px; border-radius: 999px; background: rgba(148,163,184,0.18); overflow: hidden; margin-top: 8px; }
-  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #f59e0b); transition: width .3s; }
-  .code-row {
-    display: flex; align-items: center; gap: 8px; background: #0b1120;
-    border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin: 8px 0;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88rem;
-    word-break: break-all;
+  .ep-label svg { width: 12.5px; height: 12.5px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+  .ep-url {
+    font-size: 1.18rem; font-weight: 700; letter-spacing: -0.01em;
+    word-break: break-all; line-height: 1.3;
   }
-  .code-row span { flex: 1; }
-  .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
-  .tab {
-    padding: 8px 14px; border-radius: 9px; cursor: pointer; font-size: 0.88rem; font-weight: 600;
-    background: rgba(148,163,184,0.1); color: var(--muted); border: 1px solid transparent;
+  .ep-url .ep-proto { color: var(--muted); font-weight: 500; }
+  .ep-url .ep-path { color: var(--primary-ink); }
+
+  /* Key & Copy Rows */
+  .kv-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   }
-  .tab.active { background: rgba(56,189,248,0.15); color: #7dd3fc; border-color: rgba(56,189,248,0.4); }
-  .steps { padding-left: 20px; margin: 8px 0; }
-  .steps li { margin-bottom: 8px; }
-  .alert {
-    padding: 12px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 0.9rem;
-    background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.35); color: #fecaca;
+  .code-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--surface-low); border: 1px solid var(--border);
+    border-radius: 11px; padding: 9px 12px; font-size: 0.86rem; word-break: break-all;
   }
-  .alert-info {
-    background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.3); color: #bae6fd;
+  .code-bar .code-txt { flex: 1; min-width: 0; font-weight: 500; }
+
+  /* Native <details> Lookup Drawer (Ponytail zero-JS toggle) */
+  details.lookup-drawer { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+  details.lookup-drawer summary {
+    cursor: pointer; list-style: none; font-size: 0.83rem; font-weight: 500; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 6px; user-select: none;
   }
-  .hidden { display: none !important; }
-  .toast {
-    position: fixed; right: 20px; bottom: 20px; background: #1e293b; color: #f8fafc;
-    border: 1px solid var(--accent); padding: 10px 16px; border-radius: 10px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.35); opacity: 0; pointer-events: none; transition: opacity .2s;
+  details.lookup-drawer summary::-webkit-details-marker { display: none; }
+  details.lookup-drawer summary::before {
+    content: "▸"; font-size: 0.78rem; color: var(--primary-ink); transition: transform .15s ease;
   }
-  .toast.show { opacity: 1; }
-  input.text-in {
-    background: #0b1120; border: 1px solid var(--border); color: var(--text);
-    border-radius: 9px; padding: 9px 12px; font-size: 0.9rem; width: 100%;
+  details.lookup-drawer[open] summary::before { transform: rotate(90deg); }
+  details.lookup-drawer summary:hover { color: var(--text); }
+  .lookup-body { margin-top: 10px; display: flex; gap: 8px; align-items: center; }
+
+  /* Quota & Pool Cards Grid */
+  .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+  .stat-tile {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 13px 15px; box-shadow: var(--shadow-card);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .stat-tile.recessed { background: var(--surface-low); box-shadow: none; }
+  .stat-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .stat-name { font-size: 0.88rem; font-weight: 600; line-height: 1.3; }
+  .bar-track { height: 5px; border-radius: 999px; background: var(--track); overflow: hidden; margin-top: 2px; }
+  .bar-fill { height: 100%; border-radius: 999px; background: var(--primary); transition: width .28s ease; }
+
+  /* GGGateway FunctionChoices Horizontal Segmented Selector */
+  .choice-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-bottom: 14px; }
+  .choice-btn {
+    appearance: none; text-align: left; cursor: pointer;
+    padding: 11px 13px; border-radius: 12px;
+    background: var(--surface-low); color: var(--muted);
+    border: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    transition: background .14s ease, border-color .14s ease, color .14s ease;
+  }
+  .choice-btn:hover { color: var(--text); border-color: var(--border-strong); }
+  .choice-btn.active {
+    background: var(--primary-soft); color: var(--primary-ink);
+    border: 1.5px solid var(--primary);
+  }
+  .choice-btn .c-title { font-size: 0.86rem; font-weight: 600; display: block; }
+  .choice-btn .c-sub { font-size: 0.75rem; opacity: 0.82; display: block; margin-top: 2px; }
+
+  /* Clean 3-Step List */
+  .step-list { list-style: none; padding: 0; margin: 12px 0 0; display: flex; flex-direction: column; gap: 9px; }
+  .step-list li {
+    display: flex; align-items: flex-start; gap: 10px; font-size: 0.87rem; line-height: 1.58; color: var(--text);
+  }
+  .step-num {
+    width: 21px; height: 21px; border-radius: 6px;
+    background: var(--primary-soft); color: var(--primary-ink);
+    font-size: 0.75rem; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0; margin-top: 1px;
+  }
+  code.inline {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.82em; padding: 1.5px 5px; border-radius: 5px;
+    background: var(--surface-high); color: var(--primary-ink);
+  }
+
+  @media (max-width: 640px) {
+    .wrap { padding: 16px 12px 48px; }
+    .ep-url { font-size: 1.02rem; }
   }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <header>
+  <header class="topbar">
     <div class="brand">
-      <span style="font-size:1.6rem;">🥚</span>
+      <div class="brand-mark">ER</div>
       <div>
-        <h1 id="siteTitle">Egg-Relay-ZY 公益发鸡蛋站</h1>
-        <div class="muted" id="resetCountdown">太平洋时间 00:00 自动刷新额度 · 计算中...</div>
+        <div class="brand-title">
+          <h1 id="siteTitle">Egg-Relay-ZY 公益站</h1>
+          <span class="dot-st dot-ok" id="serviceDot">运行中</span>
+        </div>
+        <div class="muted tnum" id="resetCountdown">太平洋时间 00:00 自动刷新 · 计算中...</div>
       </div>
     </div>
-    <div id="headerActions"></div>
+    <div class="top-right">
+      __THEME_SWITCHER_HTML__
+      <div id="headerActions" style="display:inline-flex;align-items:center;gap:6px;"></div>
+    </div>
   </header>
 
-  <div id="errorBanner" class="alert hidden"></div>
-  <div id="announcementBox" class="alert alert-info hidden"></div>
+  <div id="errorBanner" class="notice notice-err hidden"></div>
+  <div id="announcementBox" class="notice notice-info hidden"></div>
 
-  <!-- 1. 公益站实时脱敏状态 -->
+  <!-- 1. GGGateway 核心接入与个人密钥总卡片 -->
   <section class="card">
-    <h2>📡 公益鸡蛋池实时状态</h2>
-    <div class="grid-3" id="poolStatusGrid">
-      <div class="stat-box"><span class="muted">加载池状态中...</span></div>
-    </div>
-  </section>
-
-  <!-- 2. 登录前：Discord 领取卡片 -->
-  <section class="card" id="loginCard">
-    <h2>🎁 社区成员领取专属鸡蛋 Key</h2>
-    <p class="muted" id="guildHint">
-      使用你的 Discord 账号登录，系统将自动核验是否已加入指定社区服务器（无需任何私密权限）。通过后立即发放你的专属公益 Key，每日太平洋时间 00:00 自动刷新。
-    </p>
-    <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:14px;">
-      <a class="btn btn-discord" id="discordLoginBtn" href="/auth/discord/login">
-        使用 Discord 登录并领取鸡蛋
-      </a>
-      <a class="btn btn-ghost hidden" id="guildInviteBtn" href="#" target="_blank" rel="noopener">
-        还没进群？先加入社区服务器
-      </a>
-    </div>
-    <hr style="border:none; border-top:1px solid var(--border); margin:18px 0;" />
-    <div class="muted" style="margin-bottom:8px;">已有管理员手工发放的 Key？直接输入查询今日剩余额度：</div>
-    <div style="display:flex; gap:8px;">
-      <input class="text-in" id="manualKeyInput" placeholder="输入 sk-... 查询额度" />
-      <button class="btn btn-ghost" onclick="lookupManualKey()">查询</button>
-    </div>
-    <div id="manualKeyResult" style="margin-top:12px;"></div>
-  </section>
-
-  <!-- 3. 登录后：个人鸡蛋 Key 与配额卡片 -->
-  <section class="card hidden" id="userCard">
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
-      <div>
-        <h2 style="margin:0;">🔑 我的公益鸡蛋 Key</h2>
-        <div class="muted" id="userMeta"></div>
+    <div class="endpoint-hero">
+      <div class="endpoint-click" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI 兼容接口地址')" title="点击复制接口地址">
+        <div class="ep-label">
+          <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>Base URL（点击复制）</span>
+        </div>
+        <div class="ep-url mono tnum" id="heroEndpointDisplay">--</div>
       </div>
-      <div style="display:flex; gap:8px;">
-        <button class="btn btn-ghost btn-sm" onclick="toggleKeyMask()">显示/隐藏</button>
-        <button class="btn btn-danger btn-sm" onclick="rotateKey()">重置 Key</button>
+      <button class="btn btn-tonal btn-sm" type="button" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI Base URL')">复制地址</button>
+    </div>
+
+    <hr class="g-div" />
+
+    <!-- 未登录：Discord 成员核验领取 -->
+    <div id="loginCard">
+      <div class="kv-row">
+        <div style="flex:1; min-width:220px;">
+          <div style="font-weight:600; font-size:0.94rem; margin-bottom:3px; display:flex; align-items:center; gap:6px;">
+            <span>社区成员领取专属 Key</span>
+            <span class="tip" tabindex="0" data-tip="仅使用 Discord OAuth2 核验你是否已加入目标社区服务器，无需读取任何私信或敏感信息；每日太平洋时间 00:00 自动重置额度。">?</span>
+          </div>
+          <div class="muted" id="guildHint">通过 Discord 验证服务器成员身份后自动发放个人 Key，太平洋时间 00:00 每日刷新。</div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <a class="btn btn-primary" id="discordLoginBtn" href="/auth/discord/login">Discord 验证并领取</a>
+          <a class="btn btn-ghost hidden" id="guildInviteBtn" href="#" target="_blank" rel="noopener">加入社区服务器</a>
+        </div>
+      </div>
+
+      <details class="lookup-drawer">
+        <summary>已有管理员手工发放的 Key？查询今日剩余额度</summary>
+        <div class="lookup-body">
+          <input id="manualKeyInput" class="mono" placeholder="输入 sk-... 查询剩余次数" onkeydown="if(event.key==='Enter')lookupManualKey()" />
+          <button class="btn btn-tonal" type="button" onclick="lookupManualKey()">查询</button>
+        </div>
+        <div id="manualKeyResult" style="margin-top:10px;"></div>
+      </details>
+    </div>
+
+    <!-- 已登录：个人 API Key 行 -->
+    <div id="userCard" class="hidden">
+      <div class="kv-row" style="margin-bottom:8px;">
+        <div>
+          <div style="font-weight:600; font-size:0.92rem; display:flex; align-items:center; gap:6px;">
+            <span>我的专属 API Key</span>
+            <span class="tip" tabindex="0" data-tip="请勿公开分享个人 Key。怀疑泄露时可点击「重置 Key」，旧 Key 立即失效且保留今日已用账本。本站默认开启隐私隔离，不留存任何对话正文。">?</span>
+          </div>
+          <div class="muted tnum" id="userMeta"></div>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="btn btn-ghost btn-sm" type="button" onclick="toggleKeyMask()">显示 / 隐藏</button>
+          <button class="btn btn-tonal btn-sm" type="button" onclick="copyText(STATE.rawKey, '已复制个人 API Key')">复制 Key</button>
+          <button class="btn btn-danger btn-sm" type="button" onclick="rotateKey()">重置 Key</button>
+        </div>
+      </div>
+      <div class="code-bar mono">
+        <span class="code-txt" id="myKeyDisplay">sk-••••••••</span>
+        <span class="badge b-primary">隐私隔离已开启</span>
       </div>
     </div>
-
-    <div class="code-row">
-      <span id="myKeyDisplay">sk-****</span>
-      <button class="btn btn-primary btn-sm" onclick="copyText(STATE.rawKey, '已复制个人 API Key')">复制 Key</button>
-    </div>
-    <div class="muted" style="font-size:0.82rem;">
-      ⚠️ 请勿公开分享你的个人 Key；若怀疑泄露可随时点击「重置 Key」（旧 Key 立即失效，今日已用次数保留）。隐私声明：本站默认<b>不保存</b>你的任何对话内容。
-    </div>
-
-    <h2 style="margin-top:18px;">📊 今日剩余鸡蛋额度</h2>
-    <div class="grid-3" id="myQuotaGrid"></div>
   </section>
 
-  <!-- 4. SillyTavern（酒馆）专属小白接入指南 -->
+  <!-- 2. 登录后：我的今日剩余额度 -->
+  <div id="myQuotaSection" class="hidden">
+    <div class="sec-head">
+      <span class="sec-title">我的今日额度</span>
+      <span class="muted tnum" style="font-size:0.78rem;">仅 HTTP 200 成功响应计次</span>
+    </div>
+    <div class="grid-cards" id="myQuotaGrid"></div>
+  </div>
+
+  <!-- 3. 公益模型池实时健康 -->
+  <div class="sec-head">
+    <span class="sec-title">模型池状态</span>
+    <span class="muted" style="font-size:0.78rem;">实时脱敏可用率</span>
+  </div>
+  <div class="grid-cards" id="poolStatusGrid">
+    <div class="stat-tile"><span class="muted">正在同步模型池...</span></div>
+  </div>
+
+  <!-- 4. SillyTavern（酒馆）专属接入指南 -->
+  <div class="sec-head">
+    <span class="sec-title">SillyTavern（酒馆）接入指南</span>
+    <span class="muted" style="font-size:0.78rem;">3 步即连</span>
+  </div>
   <section class="card">
-    <h2>🍺 SillyTavern（酒馆）专属接入指南</h2>
-    <p class="muted" style="margin-top:0;">
-      下方已自动填入本站最新接口地址与你的个人 Key，任选一种连接方式照着填 3 步即可开聊（推荐使用 <b>OpenAI 兼容模式</b>，支持心跳防断连）：
-    </p>
-    <div class="tabs">
-      <button class="tab active" id="tabOai" onclick="switchGuideTab('oai')">方式一：OpenAI 兼容模式（推荐）</button>
-      <button class="tab" id="tabGem" onclick="switchGuideTab('gem')">方式二：Google AI Studio 原生模式</button>
+    <div class="choice-row" role="tablist" aria-label="SillyTavern 连接模式">
+      <button type="button" class="choice-btn active" id="tabOai" onclick="switchGuideTab('oai')">
+        <div>
+          <span class="c-title">OpenAI 兼容模式</span>
+          <span class="c-sub">推荐 · 支持流式心跳防断连</span>
+        </div>
+        <span class="badge b-primary">推荐</span>
+      </button>
+      <button type="button" class="choice-btn" id="tabGem" onclick="switchGuideTab('gem')">
+        <div>
+          <span class="c-title">Google AI Studio 原生模式</span>
+          <span class="c-sub">原生 v1beta 接口直通</span>
+        </div>
+        <span class="badge b-dim">原生</span>
+      </button>
     </div>
 
     <div id="guideOai">
-      <div class="muted">酒馆 API 地址（Custom OpenAI-compatible Reverse Proxy URL）：</div>
-      <div class="code-row">
-        <span id="oaiBaseUrl"></span>
-        <button class="btn btn-ghost btn-sm" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI Base URL')">复制地址</button>
+      <div class="muted" style="margin-bottom:6px; font-size:0.8rem;">自定义端点地址（Custom OpenAI-compatible URL）：</div>
+      <div class="code-bar mono">
+        <span class="code-txt" id="oaiBaseUrl"></span>
+        <button class="btn btn-tonal btn-sm" type="button" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI Base URL')">复制</button>
       </div>
-      <ol class="steps">
-        <li>打开 SillyTavern → 顶部插头图标（API 连接）→ API 类型选择 <b>对话补全（Chat Completion）</b>。</li>
-        <li>对话补全来源选择 <b>自定义（OpenAI 兼容 / Custom OpenAI-compatible）</b>。</li>
-        <li>将上面的 <b>API 地址</b> 填入「自定义端点 / 代理 URL」，把你的 <b>个人鸡蛋 Key</b> 填入「API 密钥」，点击 <b>连接</b> 后在模型下拉框选择 4C / 4N / 4H 对应模型即可！</li>
+      <ol class="step-list">
+        <li><span class="step-num">1</span><span>打开 SillyTavern 顶部<b>插头图标（API 连接）</b>，API 类型选择 <b>对话补全（Chat Completion）</b>。</span></li>
+        <li><span class="step-num">2</span><span>对话补全来源选择 <b>自定义（OpenAI 兼容 / Custom OpenAI-compatible）</b>。</span></li>
+        <li><span class="step-num">3</span><span>将上方地址填入「自定义端点 / 代理 URL」，填入你的<b>专属 API Key</b>，点击<b>连接</b>后即可在模型列表中选择 <code class="inline">4C / 4N / 4H / 3.1-Pro / 3.8-Flash</code> 等模型。</span></li>
       </ol>
     </div>
 
     <div id="guideGem" class="hidden">
-      <div class="muted">酒馆 Google AI Studio 代理地址（Base URL）：</div>
-      <div class="code-row">
-        <span id="gemBaseUrl"></span>
-        <button class="btn btn-ghost btn-sm" onclick="copyText(document.getElementById('gemBaseUrl').textContent, '已复制 Gemini Base URL')">复制地址</button>
+      <div class="muted" style="margin-bottom:6px; font-size:0.8rem;">Google AI Studio 反向代理地址（不含 <code class="inline">/v1</code>）：</div>
+      <div class="code-bar mono">
+        <span class="code-txt" id="gemBaseUrl"></span>
+        <button class="btn btn-tonal btn-sm" type="button" onclick="copyText(document.getElementById('gemBaseUrl').textContent, '已复制 Gemini Base URL')">复制</button>
       </div>
-      <ol class="steps">
-        <li>打开 SillyTavern → 顶部插头图标（API 连接）→ API 类型选择 <b>对话补全（Chat Completion）</b>。</li>
-        <li>对话补全来源选择 <b>Google AI Studio</b>。</li>
-        <li>在反向代理 / 自定义 URL 中填入上方地址（不含 <code>/v1</code>），填入你的 <b>个人鸡蛋 Key</b>，点击 <b>连接</b> 即可选择模型使用。</li>
+      <ol class="step-list">
+        <li><span class="step-num">1</span><span>打开 SillyTavern 顶部<b>插头图标（API 连接）</b>，API 类型选择 <b>对话补全（Chat Completion）</b>。</span></li>
+        <li><span class="step-num">2</span><span>对话补全来源选择 <b>Google AI Studio</b>。</span></li>
+        <li><span class="step-num">3</span><span>在反向代理 / 自定义 URL 中填入上方地址，填入你的<b>专属 API Key</b>，点击<b>连接</b>即可选择模型开聊。</span></li>
       </ol>
     </div>
   </section>
 </div>
+
 <div class="toast" id="toast"></div>
+<div id="zyTipBox" role="tooltip"></div>
 
 <script>
+__THEME_WIDGET_JS__
+
 const STATE = { rawKey: '', maskedKey: '', showKey: false, resetSec: 0, baseOrigin: window.location.origin };
+
+function escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 
 function showToast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), 2200);
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove('show'), 2200);
 }
 
 async function copyText(txt, msg) {
@@ -239,6 +328,13 @@ function fmtCountdown(sec) {
   return `${h}:${m}:${s}`;
 }
 
+function renderHeroEndpoint(origin) {
+  const el = document.getElementById('heroEndpointDisplay');
+  const m = String(origin || '').match(/^(https?:\/\/)(.+)$/i);
+  if (!m) { el.textContent = origin + '/v1'; return; }
+  el.innerHTML = `<span class="ep-proto">${escHtml(m[1])}</span><span>${escHtml(m[2])}</span><span class="ep-path">/v1</span>`;
+}
+
 function switchGuideTab(tab) {
   document.getElementById('tabOai').classList.toggle('active', tab === 'oai');
   document.getElementById('tabGem').classList.toggle('active', tab === 'gem');
@@ -251,16 +347,21 @@ function toggleKeyMask() {
   document.getElementById('myKeyDisplay').textContent = STATE.showKey ? STATE.rawKey : STATE.maskedKey;
 }
 
-function renderQuotaBoxes(containerId, snap) {
+function renderQuotaBoxes(containerId, snap, recessed = false) {
   const box = document.getElementById(containerId);
   if (!snap || !snap.buckets) { box.innerHTML = ''; return; }
   box.innerHTML = snap.buckets.map(b => {
     const limText = b.limit < 0 ? '不限' : b.limit;
+    const remNum = b.remaining < 0 ? '∞' : b.remaining;
     const pct = b.limit <= 0 ? 0 : Math.min(100, Math.round((b.used / b.limit) * 100));
-    return `<div class="stat-box">
-      <div class="stat-top"><b>${b.display_name || b.id}</b><span class="pill">${b.remaining < 0 ? '∞' : b.remaining} 剩</span></div>
-      <div class="muted">今日已用 ${b.used} / ${limText} 次</div>
-      <div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>
+    const badgeCls = (b.remaining === 0) ? 'b-err' : (pct >= 80 ? 'b-warn' : 'b-primary');
+    return `<div class="stat-tile${recessed ? ' recessed' : ''}">
+      <div class="stat-top">
+        <span class="stat-name">${escHtml(b.display_name || b.id)}</span>
+        <span class="badge ${badgeCls}">${escHtml(remNum)} 剩</span>
+      </div>
+      <div class="muted tnum" style="font-size:0.8rem;">已用 ${escHtml(b.used)} / ${escHtml(limText)} 次</div>
+      <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
     </div>`;
   }).join('');
 }
@@ -274,7 +375,7 @@ async function rotateKey() {
   STATE.maskedKey = j.key.key_preview;
   STATE.showKey = true;
   document.getElementById('myKeyDisplay').textContent = STATE.rawKey;
-  showToast('已生成全新 Key，请同步更新酒馆配置！');
+  showToast('已生成新 Key，请同步更新酒馆配置');
 }
 
 async function lookupManualKey() {
@@ -286,11 +387,11 @@ async function lookupManualKey() {
   const j = await r.json();
   const out = document.getElementById('manualKeyResult');
   if (!r.ok || !j.ok) {
-    out.innerHTML = `<div class="alert">${j.message || '未找到该 Key'}</div>`;
+    out.innerHTML = `<div class="notice notice-err" style="margin:0;">${escHtml(j.message || '未找到该 Key')}</div>`;
     return;
   }
-  out.innerHTML = `<div class="muted" style="margin-bottom:8px;">Key：<b>${j.name}</b> · 状态：${j.quota.status} · RPM 上限：${j.quota.rpm_limit}/分</div><div class="grid-3" id="manualQGrid"></div>`;
-  renderQuotaBoxes('manualQGrid', j.quota);
+  out.innerHTML = `<div class="muted tnum" style="margin-bottom:8px;">Key：<b>${escHtml(j.name)}</b> · 状态：${escHtml(j.quota.status)} · 限速：${escHtml(j.quota.rpm_limit)}/分</div><div class="grid-cards" id="manualQGrid"></div>`;
+  renderQuotaBoxes('manualQGrid', j.quota, true);
 }
 
 async function loadPortal() {
@@ -318,7 +419,7 @@ async function loadPortal() {
   }
   if (stRes.discord_guild_name) {
     document.getElementById('guildHint').textContent =
-      `使用 Discord 账号登录，系统将自动核验你是否已加入「${stRes.discord_guild_name}」。通过后立即发放专属鸡蛋 Key，每日太平洋时间 00:00 自动刷新。`;
+      `使用 Discord 登录自动核验「${stRes.discord_guild_name}」成员身份，通过后即发专属 Key，太平洋时间 00:00 每日重置。`;
   }
   if (stRes.discord_guild_invite_url) {
     const inv = document.getElementById('guildInviteBtn');
@@ -328,44 +429,52 @@ async function loadPortal() {
   if (stRes.public_base_url) STATE.baseOrigin = stRes.public_base_url.replace(/\/+$/, '');
   document.getElementById('oaiBaseUrl').textContent = `${STATE.baseOrigin}/v1`;
   document.getElementById('gemBaseUrl').textContent = STATE.baseOrigin;
+  renderHeroEndpoint(STATE.baseOrigin);
 
   STATE.resetSec = Number(stRes.seconds_until_reset || 0);
   const grid = document.getElementById('poolStatusGrid');
   const poolModels = stRes.buckets || [];
   if (poolModels.length) {
     grid.innerHTML = poolModels.map(m => {
-      const dotCls = m.health === 'ok' ? 'dot-green' : (m.health === 'busy' ? 'dot-amber' : 'dot-red');
-      const label = m.health === 'ok' ? '运行正常' : (m.health === 'busy' ? '排队/紧张' : '冷却中');
-      return `<div class="stat-box">
-        <div class="stat-top"><b>${m.display_name}</b><span><i class="dot ${dotCls}"></i> ${label}</span></div>
-        <div class="muted">默认每日配额：${m.default_daily_limit} 次 · 池可用率 ${m.pool_remaining_pct ?? '--'}%</div>
+      const dotCls = m.health === 'ok' ? 'dot-ok' : (m.health === 'busy' ? 'dot-warn' : 'dot-err');
+      const label = m.health === 'ok' ? '正常' : (m.health === 'busy' ? '紧张' : '冷却中');
+      const pct = m.pool_remaining_pct == null ? 100 : Math.max(0, Math.min(100, Number(m.pool_remaining_pct)));
+      return `<div class="stat-tile">
+        <div class="stat-top">
+          <span class="stat-name">${escHtml(m.display_name)}</span>
+          <span class="dot-st ${dotCls}">${label}</span>
+        </div>
+        <div class="muted tnum" style="font-size:0.79rem;">每日默认 ${escHtml(m.default_daily_limit)} 次 · 池余量 ${m.pool_remaining_pct ?? '--'}%</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
       </div>`;
     }).join('');
   } else {
-    grid.innerHTML = '<div class="stat-box"><span class="muted">暂无可用池数据</span></div>';
+    grid.innerHTML = '<div class="stat-tile"><span class="muted">暂无可用池数据</span></div>';
   }
 
   const hdr = document.getElementById('headerActions');
   if (meRes.logged_in && meRes.user && meRes.key) {
     document.getElementById('loginCard').classList.add('hidden');
     document.getElementById('userCard').classList.remove('hidden');
+    document.getElementById('myQuotaSection').classList.remove('hidden');
     STATE.rawKey = meRes.key.key_value;
     STATE.maskedKey = meRes.key.key_preview;
     document.getElementById('myKeyDisplay').textContent = STATE.maskedKey;
+    const uname = meRes.user.global_name || meRes.user.username;
     document.getElementById('userMeta').textContent =
-      `Discord: ${meRes.user.global_name || meRes.user.username} · 档位: ${meRes.quota.tier_name} · 限速: ${meRes.quota.rpm_limit} 次/分`;
+      `${uname} · 档位 ${meRes.quota.tier_name} · 限速 ${meRes.quota.rpm_limit} 次/分`;
     renderQuotaBoxes('myQuotaGrid', meRes.quota);
-    hdr.innerHTML = `<span class="pill">👤 ${meRes.user.global_name || meRes.user.username}</span>
+    hdr.innerHTML = `<span class="badge b-primary">${escHtml(uname)}</span>
       <form method="post" action="/auth/discord/logout" style="display:inline;"><button class="btn btn-ghost btn-sm" type="submit">退出</button></form>`;
   } else {
-    hdr.innerHTML = `<a class="btn btn-discord btn-sm" href="/auth/discord/login">Discord 登录</a>`;
+    hdr.innerHTML = `<a class="btn btn-tonal btn-sm" href="/auth/discord/login">Discord 登录</a>`;
   }
 }
 
 setInterval(() => {
   if (STATE.resetSec > 0) STATE.resetSec -= 1;
   document.getElementById('resetCountdown').textContent =
-    `太平洋时间 00:00 自动刷新 · 距离下次放蛋：${fmtCountdown(STATE.resetSec)}`;
+    `太平洋 00:00 自动刷新 · 剩余 ${fmtCountdown(STATE.resetSec)}`;
 }, 1000);
 
 loadPortal();
@@ -373,3 +482,8 @@ loadPortal();
 </body>
 </html>
 """
+    .replace("__THEME_BOOT_SCRIPT__", THEME_BOOT_SCRIPT)
+    .replace("__THEME_SHARED_CSS__", THEME_SHARED_CSS)
+    .replace("__THEME_SWITCHER_HTML__", THEME_SWITCHER_HTML)
+    .replace("__THEME_WIDGET_JS__", THEME_WIDGET_JS)
+)

@@ -164,3 +164,19 @@ def test_local_login_sync_token_and_bat_generation() -> None:
     assert local_login_script.consume_sync_token(tok["token"], burn=False) is not None
     assert local_login_script.consume_sync_token(tok["token"], burn=True) is not None
     assert local_login_script.consume_sync_token(tok["token"], burn=True) is None
+
+
+def test_unified_pale_teal_theme_and_three_mode_switcher() -> None:
+    import re
+    from gateway.zy.admin_zy_ui import ADMIN_ZY_HTML
+    from gateway.zy.portal_ui import PORTAL_HTML
+    from gateway.zy.ui_theme import LOGIN_ZY_HTML
+
+    for name, html_doc in (("portal", PORTAL_HTML), ("admin", ADMIN_ZY_HTML), ("login", LOGIN_ZY_HTML)):
+        assert "__THEME_" not in html_doc, f"Unreplaced placeholder in {name}"
+        assert "--primary: #149688;" in html_doc
+        assert "--primary: #63d8c8;" in html_doc
+        modes = set(re.findall(r'data-theme-set="([^"]+)"', html_doc))
+        assert modes == {"light", "dark", "system"}, f"{name} theme modes mismatch: {modes}"
+        assert "浅色" in html_doc and "深色" in html_doc and "跟随系统" in html_doc
+
